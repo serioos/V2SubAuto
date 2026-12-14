@@ -5,8 +5,8 @@ using V2SubAuto.Models;
 namespace V2SubAuto.Services
 {
     /// <summary>
-    /// Exact port of V2RayN's ConfigDbHandler.DedupServerList & CompareProfileItem,
-    /// using an O(N) hash key over the exact same compared fields for speed on 10,000+ configs.
+    /// High-throughput port of V2RayN's ConfigDbHandler.DedupServerList & CompareProfileItem,
+    /// using a zero-allocation IEqualityComparer&lt;ProxyNode&gt; over all identity, transport, and TLS/Reality fields.
     /// </summary>
     public static class DeduplicationService
     {
@@ -15,80 +15,140 @@ namespace V2SubAuto.Services
             if (nodes.Count <= 1)
                 return new List<ProxyNode>(nodes);
 
-            var working = new List<ProxyNode>(nodes);
-            if (!keepOlderDedupl)
-            {
-                working.Reverse();
-            }
+            var seen = new HashSet<ProxyNode>(nodes.Count, ProxyNodeEqualityComparer.Instance);
+            var kept = new List<ProxyNode>(nodes.Count);
 
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            var kept = new List<ProxyNode>(working.Count);
-
-            foreach (var item in working)
+            if (keepOlderDedupl)
             {
-                var key = BuildComparisonKey(item);
-                if (seen.Add(key))
+                for (int i = 0; i < nodes.Count; i++)
                 {
-                    kept.Add(item);
+                    var item = nodes[i];
+                    if (seen.Add(item))
+                    {
+                        kept.Add(item);
+                    }
                 }
             }
-
-            if (!keepOlderDedupl)
+            else
             {
+                for (int i = nodes.Count - 1; i >= 0; i--)
+                {
+                    var item = nodes[i];
+                    if (seen.Add(item))
+                    {
+                        kept.Add(item);
+                    }
+                }
                 kept.Reverse();
             }
 
             return kept;
         }
 
-        /// <summary>
-        /// Mirrors V2RayN CompareProfileItem(o, n, remarks: false):
-        /// compares protocol, address, port, credentials, encryption/method, transport, and TLS/Reality fields.
-        /// </summary>
-        private static string BuildComparisonKey(ProxyNode n)
+        private sealed class ProxyNodeEqualityComparer : IEqualityComparer<ProxyNode>
         {
-            static string Norm(string? s) => string.IsNullOrEmpty(s) ? string.Empty : s;
-            static string NormLower(string? s) => string.IsNullOrEmpty(s) ? string.Empty : s.Trim().ToLowerInvariant();
+            public static readonly ProxyNodeEqualityComparer Instance = new();
 
-            // V2RayN exempts Trojan from StreamSecurity comparison:
-            // (o.ConfigType == EConfigType.Trojan || o.StreamSecurity == n.StreamSecurity)
-            var streamSec = n.Protocol == ProxyProtocol.Trojan ? "trojan_exempt" : NormLower(n.StreamSecurity);
+            private static ReadOnlySpan<char> TrimSpan(string? s) =>
+                string.IsNullOrEmpty(s) ? ReadOnlySpan<char>.Empty : s.AsSpan().Trim();
 
-            return string.Join("\u001F",
-                (int)n.Protocol,
-                NormLower(n.Address),
-                n.Port,
-                Norm(n.Password),
-                Norm(n.Username),
-                NormLower(n.VlessEncryption),
-                NormLower(n.SsMethod),
-                Norm(n.SsPlugin),
-                NormLower(n.VmessSecurity),
-                n.VmessAlterId,
-                NormLower(n.Network),
-                NormLower(n.RawHeaderType),
-                NormLower(n.Host),
-                Norm(n.Path),
-                NormLower(n.XhttpMode),
-                Norm(n.XhttpExtra),
-                NormLower(n.GrpcAuthority),
-                Norm(n.GrpcServiceName),
-                NormLower(n.GrpcMode),
-                NormLower(n.KcpHeaderType),
-                Norm(n.KcpSeed),
-                streamSec,
-                NormLower(n.Flow),
-                Norm(n.SalamanderPass),
-                NormLower(n.CongestionControl),
-                NormLower(n.Sni),
-                NormLower(n.Alpn),
-                NormLower(n.Fingerprint),
-                Norm(n.PublicKey),
-                Norm(n.ShortId),
-                Norm(n.SpiderX),
-                Norm(n.WgLocalAddress),
-                Norm(n.WgReserved),
-                n.WgMtu);
+            private static bool EqExact(string? a, string? b) =>
+                string.Equals(a ?? string.Empty, b ?? string.Empty, StringComparison.Ordinal);
+
+            private static bool EqTrimIgnoreCase(string? a, string? b) =>
+                TrimSpan(a).Equals(TrimSpan(b), StringComparison.OrdinalIgnoreCase);
+
+            private static void AddTrimIgnoreCase(ref HashCode hc, string? s)
+            {
+                var span = TrimSpan(s);
+                hc.Add(string.GetHashCode(span, StringComparison.OrdinalIgnoreCase));
+            }
+
+            private static void AddExact(ref HashCode hc, string? s)
+            {
+                hc.Add(s ?? string.Empty, StringComparer.Ordinal);
+            }
+
+            public bool Equals(ProxyNode? x, ProxyNode? y)
+            {
+                if (ReferenceEquals(x, y)) return true;
+                if (x is null || y is null) return false;
+
+                return x.Protocol == y.Protocol
+                    && x.Port == y.Port
+                    && x.VmessAlterId == y.VmessAlterId
+                    && x.WgMtu == y.WgMtu
+                    && EqTrimIgnoreCase(x.Address, y.Address)
+                    && EqExact(x.Password, y.Password)
+                    && EqExact(x.Username, y.Username)
+                    && EqTrimIgnoreCase(x.VlessEncryption, y.VlessEncryption)
+                    && EqTrimIgnoreCase(x.SsMethod, y.SsMethod)
+                    && EqExact(x.SsPlugin, y.SsPlugin)
+                    && EqTrimIgnoreCase(x.VmessSecurity, y.VmessSecurity)
+                    && EqTrimIgnoreCase(x.Network, y.Network)
+                    && EqTrimIgnoreCase(x.RawHeaderType, y.RawHeaderType)
+                    && EqTrimIgnoreCase(x.Host, y.Host)
+                    && EqExact(x.Path, y.Path)
+                    && EqTrimIgnoreCase(x.XhttpMode, y.XhttpMode)
+                    && EqExact(x.XhttpExtra, y.XhttpExtra)
+                    && EqTrimIgnoreCase(x.GrpcAuthority, y.GrpcAuthority)
+                    && EqExact(x.GrpcServiceName, y.GrpcServiceName)
+                    && EqTrimIgnoreCase(x.GrpcMode, y.GrpcMode)
+                    && EqTrimIgnoreCase(x.KcpHeaderType, y.KcpHeaderType)
+                    && EqExact(x.KcpSeed, y.KcpSeed)
+                    && EqTrimIgnoreCase(x.StreamSecurity, y.StreamSecurity)
+                    && EqTrimIgnoreCase(x.Flow, y.Flow)
+                    && EqExact(x.SalamanderPass, y.SalamanderPass)
+                    && EqTrimIgnoreCase(x.CongestionControl, y.CongestionControl)
+                    && EqTrimIgnoreCase(x.Sni, y.Sni)
+                    && EqTrimIgnoreCase(x.Alpn, y.Alpn)
+                    && EqTrimIgnoreCase(x.Fingerprint, y.Fingerprint)
+                    && EqExact(x.PublicKey, y.PublicKey)
+                    && EqExact(x.ShortId, y.ShortId)
+                    && EqExact(x.SpiderX, y.SpiderX)
+                    && EqExact(x.WgLocalAddress, y.WgLocalAddress)
+                    && EqExact(x.WgReserved, y.WgReserved);
+            }
+
+            public int GetHashCode(ProxyNode n)
+            {
+                var hc = new HashCode();
+                hc.Add((int)n.Protocol);
+                hc.Add(n.Port);
+                hc.Add(n.VmessAlterId);
+                hc.Add(n.WgMtu);
+                AddTrimIgnoreCase(ref hc, n.Address);
+                AddExact(ref hc, n.Password);
+                AddExact(ref hc, n.Username);
+                AddTrimIgnoreCase(ref hc, n.VlessEncryption);
+                AddTrimIgnoreCase(ref hc, n.SsMethod);
+                AddExact(ref hc, n.SsPlugin);
+                AddTrimIgnoreCase(ref hc, n.VmessSecurity);
+                AddTrimIgnoreCase(ref hc, n.Network);
+                AddTrimIgnoreCase(ref hc, n.RawHeaderType);
+                AddTrimIgnoreCase(ref hc, n.Host);
+                AddExact(ref hc, n.Path);
+                AddTrimIgnoreCase(ref hc, n.XhttpMode);
+                AddExact(ref hc, n.XhttpExtra);
+                AddTrimIgnoreCase(ref hc, n.GrpcAuthority);
+                AddExact(ref hc, n.GrpcServiceName);
+                AddTrimIgnoreCase(ref hc, n.GrpcMode);
+                AddTrimIgnoreCase(ref hc, n.KcpHeaderType);
+                AddExact(ref hc, n.KcpSeed);
+                AddTrimIgnoreCase(ref hc, n.StreamSecurity);
+                AddTrimIgnoreCase(ref hc, n.Flow);
+                AddExact(ref hc, n.SalamanderPass);
+                AddTrimIgnoreCase(ref hc, n.CongestionControl);
+                AddTrimIgnoreCase(ref hc, n.Sni);
+                AddTrimIgnoreCase(ref hc, n.Alpn);
+                AddTrimIgnoreCase(ref hc, n.Fingerprint);
+                AddExact(ref hc, n.PublicKey);
+                AddExact(ref hc, n.ShortId);
+                AddExact(ref hc, n.SpiderX);
+                AddExact(ref hc, n.WgLocalAddress);
+                AddExact(ref hc, n.WgReserved);
+                return hc.ToHashCode();
+            }
         }
     }
 }

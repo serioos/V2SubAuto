@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -77,13 +79,32 @@ namespace V2SubAuto
             // Pre-load last good subscription so V2RayN can fetch immediately after boot
             int cachedCount = 0;
             DateTime? cachedTimestamp = null;
+            List<ProxyNode>? cachedNodes = null;
             var (cachedRaw, cachedB64) = _settingsService.LoadLastSubscription();
-            if (!string.IsNullOrWhiteSpace(cachedB64))
+
+            // Reconcile partially written cache files if one exists without the other
+            if (string.IsNullOrWhiteSpace(cachedRaw) && !string.IsNullOrWhiteSpace(cachedB64))
             {
-                cachedCount = cachedRaw.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length;
+                cachedRaw = NodeParser.TryDecodeBase64(cachedB64) ?? string.Empty;
+            }
+            else if (!string.IsNullOrWhiteSpace(cachedRaw) && string.IsNullOrWhiteSpace(cachedB64))
+            {
+                cachedB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(cachedRaw));
+            }
+
+            if (!string.IsNullOrWhiteSpace(cachedRaw) && !string.IsNullOrWhiteSpace(cachedB64))
+            {
+                cachedNodes = NodeParser.ParseSubscriptionContent(cachedRaw, "Cached");
+                cachedCount = cachedNodes.Count > 0
+                    ? cachedNodes.Count
+                    : cachedRaw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Length;
+
                 cachedTimestamp = File.Exists(_settingsService.LastSubBase64Path)
                     ? File.GetLastWriteTimeUtc(_settingsService.LastSubBase64Path)
-                    : DateTime.UtcNow;
+                    : (File.Exists(_settingsService.LastSubRawPath)
+                        ? File.GetLastWriteTimeUtc(_settingsService.LastSubRawPath)
+                        : DateTime.UtcNow);
+
                 _localServer.UpdatePayload(cachedRaw, cachedB64, cachedCount, cachedTimestamp.Value);
             }
 
@@ -98,7 +119,7 @@ namespace V2SubAuto
 
             if (cachedCount > 0)
             {
-                _orchestrator.InitializeCachedState(cachedCount, cachedTimestamp);
+                _orchestrator.InitializeCachedState(cachedCount, cachedTimestamp, cachedNodes);
             }
 
             _mainWindow = new MainWindow(
@@ -198,7 +219,7 @@ namespace V2SubAuto
             var openItem = new System.Windows.Forms.ToolStripMenuItem("Open Dashboard");
             _trayOpenFont = new Font(openItem.Font, System.Drawing.FontStyle.Bold);
             openItem.Font = _trayOpenFont;
-            openItem.Click += (_, _) => Dispatcher.Invoke(ShowMainWindow);
+            openItem.Click += (_, _) => Dispatcher.BeginInvoke(ShowMainWindow);
 
             var runItem = new System.Windows.Forms.ToolStripMenuItem("Run Pipeline Now");
             runItem.Click += (_, _) => _ = Task.Run(() => _orchestrator.RunPipelineAsync());
@@ -207,7 +228,7 @@ namespace V2SubAuto
             stopItem.Click += (_, _) => _orchestrator.CancelCurrentRun();
 
             var copyUrlItem = new System.Windows.Forms.ToolStripMenuItem("Copy Local Subscription URL");
-            copyUrlItem.Click += (_, _) => Dispatcher.Invoke(() =>
+            copyUrlItem.Click += (_, _) => Dispatcher.BeginInvoke(() =>
             {
                 try
                 {
@@ -218,7 +239,7 @@ namespace V2SubAuto
             });
 
             var copyLanUrlItem = new System.Windows.Forms.ToolStripMenuItem("Copy LAN Subscription URL");
-            copyLanUrlItem.Click += (_, _) => Dispatcher.Invoke(() =>
+            copyLanUrlItem.Click += (_, _) => Dispatcher.BeginInvoke(() =>
             {
                 try
                 {
@@ -236,7 +257,7 @@ namespace V2SubAuto
             });
 
             var exitItem = new System.Windows.Forms.ToolStripMenuItem("Exit");
-            exitItem.Click += (_, _) => Dispatcher.Invoke(RequestExit);
+            exitItem.Click += (_, _) => Dispatcher.BeginInvoke(RequestExit);
 
             _trayMenu.Items.Add(openItem);
             _trayMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
@@ -259,7 +280,7 @@ namespace V2SubAuto
                 ContextMenuStrip = _trayMenu
             };
 
-            _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowMainWindow);
+            _trayIcon.DoubleClick += (_, _) => Dispatcher.BeginInvoke(ShowMainWindow);
         }
 
         private void ShowMainWindow()

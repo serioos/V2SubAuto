@@ -269,8 +269,11 @@ namespace V2SubAuto.Services
             SemaphoreSlim globalProbeGate,
             Action markOneCompleted,
             Action<string> log,
-            CancellationToken ct)
+            CancellationToken ct,
+            ConcurrentDictionary<string, int>? loggedBatchErrors = null)
         {
+            bool isRootCall = loggedBatchErrors == null;
+            loggedBatchErrors ??= new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
             if (!File.Exists(exePath))
             {
                 log($"Warning: {coreType} executable not found at {exePath}. Skipping {groupNodes.Count} {coreType} configs.");
@@ -289,6 +292,7 @@ namespace V2SubAuto.Services
             int effectiveBatchSize = Math.Clamp(pageSize, 1, AppSettings.MaxRealPingBatchSize);
             var batches = Chunk(groupNodes, effectiveBatchSize).ToList();
             var batchLock = new object();
+            int batchesCompleted = 0;
 
             var outerOpts = new ParallelOptions
             {
@@ -317,7 +321,10 @@ namespace V2SubAuto.Services
                         if (!string.IsNullOrWhiteSpace(err))
                         {
                             var firstLine = err.Split('\n')[0].Trim();
-                            log($"{coreType} batch ({testable.Count} nodes) failed to start: {firstLine}");
+                            if (loggedBatchErrors.AddOrUpdate(firstLine, 1, (_, count) => count + 1) == 1)
+                            {
+                                log($"{coreType} batch ({testable.Count} nodes) failed to start: {firstLine}");
+                            }
                         }
 
                         if (testable.Count == 1)
@@ -363,7 +370,7 @@ namespace V2SubAuto.Services
                     }).ConfigureAwait(false);
                 }
 
-                if (delayInterval > TimeSpan.Zero)
+                if (Interlocked.Increment(ref batchesCompleted) < batches.Count && delayInterval > TimeSpan.Zero)
                 {
                     await Task.Delay(delayInterval, outerCt).ConfigureAwait(false);
                 }
@@ -376,7 +383,7 @@ namespace V2SubAuto.Services
                 if (nextSize >= 1)
                 {
                     log($"Retesting {failedBatches.Count} {coreType} configs in smaller batches of {nextSize}...");
-                    await RunRealPingCoreGroupAsync(coreType, exePath, failedBatches, nextSize, settings, globalProbeGate, markOneCompleted, log, ct).ConfigureAwait(false);
+                    await RunRealPingCoreGroupAsync(coreType, exePath, failedBatches, nextSize, settings, globalProbeGate, markOneCompleted, log, ct, loggedBatchErrors).ConfigureAwait(false);
                 }
                 else
                 {
@@ -385,6 +392,19 @@ namespace V2SubAuto.Services
                         n.RealDelayMs = -1;
                         markOneCompleted();
                     }
+                }
+            }
+
+            if (isRootCall)
+            {
+                int suppressed = 0;
+                foreach (var count in loggedBatchErrors.Values)
+                {
+                    if (count > 1) suppressed += count - 1;
+                }
+                if (suppressed > 0)
+                {
+                    log($"{coreType} suppressed {suppressed} repeated batch start error(s).");
                 }
             }
         }
@@ -417,7 +437,11 @@ namespace V2SubAuto.Services
                     log(msg);
             }
 
-            bool allowEarlyStop = settings.MaxOutputConfigs > 0 && settings.OutputSortMode == SortOrderMode.DelayAscending;
+            int concurrency = Math.Max(1, settings.MixedConcurrencyCount);
+            bool allowEarlyStop = settings.EnableRealDelayTest
+                && settings.MaxOutputConfigs > 0
+                && settings.OutputSortMode == SortOrderMode.DelayAscending;
+            int earlyStopTarget = settings.MaxOutputConfigs + concurrency;
             using var earlyStopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var activeCt = earlyStopCts.Token;
 
@@ -425,7 +449,6 @@ namespace V2SubAuto.Services
             var singboxPath = _settingsService.ResolvePath(settings.SingboxExecutablePath);
             var pingTimeout = TimeSpan.FromSeconds(Math.Max(2, settings.RealPingTimeoutSeconds));
             var speedTimeout = TimeSpan.FromSeconds(Math.Max(2, settings.SpeedTestTimeoutSeconds));
-            int concurrency = Math.Max(1, settings.MixedConcurrencyCount);
             bool allowInsecure = settings.AllowInsecureAndUnencrypted;
 
             var xrayNodes = ordered.Where(n => CoreConfigGenerator.ResolveCoreEngine(n, allowInsecure) == CoreEngineType.Xray).ToList();
@@ -434,8 +457,10 @@ namespace V2SubAuto.Services
             using var sharedConcurrencyGate = new SemaphoreSlim(concurrency, concurrency);
             var mirrorFailures = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
-            async Task RunEngineSpeedtestAsync(CoreEngineType coreType, string exePath, List<ProxyNode> groupNodes, int maxBatchSize)
+            async Task RunEngineSpeedtestAsync(CoreEngineType coreType, string exePath, List<ProxyNode> groupNodes, int maxBatchSize, ConcurrentDictionary<string, int>? loggedBatchErrors = null)
             {
+                bool isRootCall = loggedBatchErrors == null;
+                loggedBatchErrors ??= new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
                 if (groupNodes.Count == 0) return;
 
                 if (!File.Exists(exePath))
@@ -477,7 +502,10 @@ namespace V2SubAuto.Services
                             if (!string.IsNullOrWhiteSpace(err))
                             {
                                 var firstLine = err.Split('\n')[0].Trim();
-                                log($"{coreType} speedtest batch ({testable.Count} nodes) failed to start: {firstLine}");
+                                if (loggedBatchErrors.AddOrUpdate(firstLine, 1, (_, count) => count + 1) == 1)
+                                {
+                                    log($"{coreType} speedtest batch ({testable.Count} nodes) failed to start: {firstLine}");
+                                }
                             }
 
                             if (testable.Count == 1)
@@ -543,9 +571,9 @@ namespace V2SubAuto.Services
                                         node.RealDelayMs > 0 &&
                                         (settings.MinDownloadSpeedMBps <= 0 || node.DownloadSpeedMBps >= settings.MinDownloadSpeedMBps))
                                     {
-                                        if (Interlocked.Increment(ref fastFound) >= settings.MaxOutputConfigs)
+                                        if (Interlocked.Increment(ref fastFound) >= earlyStopTarget)
                                         {
-                                            log($"Early stop: reached {settings.MaxOutputConfigs} qualifying fast configs.");
+                                            log($"Early stop: reached {earlyStopTarget} qualifying fast configs (target {settings.MaxOutputConfigs}).");
                                             try { earlyStopCts.Cancel(); } catch { }
                                         }
                                     }
@@ -570,7 +598,7 @@ namespace V2SubAuto.Services
                     if (nextSize >= 1)
                     {
                         log($"Retesting {failedBatches.Count} {coreType} speedtest configs in smaller batches of {nextSize}...");
-                        await RunEngineSpeedtestAsync(coreType, exePath, failedBatches, nextSize).ConfigureAwait(false);
+                        await RunEngineSpeedtestAsync(coreType, exePath, failedBatches, nextSize, loggedBatchErrors).ConfigureAwait(false);
                     }
                     else
                     {
@@ -581,6 +609,19 @@ namespace V2SubAuto.Services
                             var done = Interlocked.Increment(ref completed);
                             onNodeTested(done, ordered.Count, n);
                         }
+                    }
+                }
+
+                if (isRootCall)
+                {
+                    int suppressed = 0;
+                    foreach (var count in loggedBatchErrors.Values)
+                    {
+                        if (count > 1) suppressed += count - 1;
+                    }
+                    if (suppressed > 0)
+                    {
+                        log($"{coreType} speedtest suppressed {suppressed} repeated batch start error(s).");
                     }
                 }
             }
@@ -668,6 +709,17 @@ namespace V2SubAuto.Services
                         break;
                     }
 
+                    if (retryBatch.Count < activeBatch.Count)
+                    {
+                        var retrySet = new HashSet<string>(retryBatch.Select(t => t.Id));
+                        foreach (var n in activeBatch)
+                        {
+                            if (!retrySet.Contains(n.Id))
+                            {
+                                onNodeDropped(n);
+                            }
+                        }
+                    }
                     activeBatch = retryBatch;
                     currentLeasedPorts = retryPorts;
                 }
@@ -765,6 +817,11 @@ namespace V2SubAuto.Services
                         {
                             var ms = Math.Max(1, (int)sw.Elapsed.TotalMilliseconds);
                             timings.Add(ms);
+                            if (resp.StatusCode != HttpStatusCode.NoContent)
+                            {
+                                // Drain small bodies (e.g. Apple/Microsoft connect tests) so SocketsHttpHandler keeps the TLS connection pooled for probe #2
+                                await DrainSmallBodyAsync(resp.Content, linkedCts.Token).ConfigureAwait(false);
+                            }
                         }
                         else if (i == 0)
                         {
@@ -793,6 +850,32 @@ namespace V2SubAuto.Services
             catch
             {
                 return -1;
+            }
+        }
+
+        private static async Task DrainSmallBodyAsync(HttpContent content, CancellationToken ct)
+        {
+            const int MaxDrainBytes = 4096;
+            byte[]? buf = null;
+            try
+            {
+                await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                buf = ArrayPool<byte>.Shared.Rent(1024);
+                int remaining = MaxDrainBytes;
+                while (remaining > 0)
+                {
+                    int read = await stream.ReadAsync(buf.AsMemory(0, Math.Min(1024, remaining)), ct).ConfigureAwait(false);
+                    if (read <= 0) break;
+                    remaining -= read;
+                }
+            }
+            catch
+            {
+                // Best-effort drain for keep-alive reuse
+            }
+            finally
+            {
+                if (buf != null) ArrayPool<byte>.Shared.Return(buf);
             }
         }
 
@@ -872,12 +955,17 @@ namespace V2SubAuto.Services
             bool connected = false;
             string? error = null;
             Stopwatch? totalSw = null;
+            Stopwatch? windowSw = null;
+            long windowBytes = 0;
+            double lastReadTotalSeconds = 0;
+            double lastWindowReadSeconds = 0;
             byte[]? buffer = null;
 
             try
             {
-                // Quick 4s header check so blocked mirrors fail over fast
-                using var headerTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                // Quick header check capped to the configured speedtest timeout so blocked mirrors fail over fast
+                var headerTimeout = TimeSpan.FromSeconds(Math.Min(4.0, timeout.TotalSeconds));
+                using var headerTimeoutCts = new CancellationTokenSource(headerTimeout);
                 using var headerLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, headerTimeoutCts.Token);
 
                 using var resp = await client.GetAsync(speedTestUrl, HttpCompletionOption.ResponseHeadersRead, headerLinkedCts.Token).ConfigureAwait(false);
@@ -896,8 +984,7 @@ namespace V2SubAuto.Services
                 await using var stream = await resp.Content.ReadAsStreamAsync(streamToken).ConfigureAwait(false);
                 buffer = ArrayPool<byte>.Shared.Rent(65536);
 
-                var windowSw = Stopwatch.StartNew();
-                long windowBytes = 0;
+                windowSw = Stopwatch.StartNew();
 
                 // Single reusable CTS for 3s zero-byte stall abort (avoids per-64KB CTS allocation churn)
                 using var stallCts = CancellationTokenSource.CreateLinkedTokenSource(streamToken);
@@ -910,20 +997,17 @@ namespace V2SubAuto.Services
 
                     totalBytes += read;
                     windowBytes += read;
+                    lastReadTotalSeconds = totalSw.Elapsed.TotalSeconds;
+                    lastWindowReadSeconds = windowSw.Elapsed.TotalSeconds;
 
                     if (windowSw.ElapsedMilliseconds >= 1000)
                     {
-                        var bps = windowBytes / windowSw.Elapsed.TotalSeconds;
+                        var bps = windowBytes / lastWindowReadSeconds;
                         if (bps > maxBytesPerSecond) maxBytesPerSecond = bps;
                         windowBytes = 0;
+                        lastWindowReadSeconds = 0;
                         windowSw.Restart();
                     }
-                }
-
-                if (windowBytes > 0 && windowSw.Elapsed.TotalSeconds > 0.1)
-                {
-                    var bps = windowBytes / windowSw.Elapsed.TotalSeconds;
-                    if (bps > maxBytesPerSecond) maxBytesPerSecond = bps;
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -946,18 +1030,33 @@ namespace V2SubAuto.Services
             finally
             {
                 totalSw?.Stop();
+                windowSw?.Stop();
+
+                // Account for the final partial window up to the last active read (excluding any stall time)
+                if (windowBytes > 0 && lastWindowReadSeconds > 0.1)
+                {
+                    var bps = windowBytes / lastWindowReadSeconds;
+                    if (bps > maxBytesPerSecond) maxBytesPerSecond = bps;
+                }
+
                 if (buffer != null)
                 {
                     ArrayPool<byte>.Shared.Return(buffer);
                 }
             }
 
-            if (maxBytesPerSecond <= 0 && totalBytes > 0 && totalSw != null && totalSw.Elapsed.TotalSeconds > 0.05)
+            if (maxBytesPerSecond <= 0 && totalBytes > 0)
             {
-                maxBytesPerSecond = totalBytes / totalSw.Elapsed.TotalSeconds;
+                var activeSeconds = lastReadTotalSeconds > 0.05
+                    ? lastReadTotalSeconds
+                    : (totalSw?.Elapsed.TotalSeconds ?? 0);
+                if (activeSeconds > 0.05)
+                {
+                    maxBytesPerSecond = totalBytes / activeSeconds;
+                }
             }
 
-            return (connected, Math.Round(maxBytesPerSecond / 1_000_000.0, 1), error);
+            return (connected, Math.Round(maxBytesPerSecond / 1_000_000.0, 2), error);
         }
 
         private static SocketsHttpHandler CreateProxyHandler(int localPort, TimeSpan connectTimeout)
@@ -979,7 +1078,7 @@ namespace V2SubAuto.Services
             {
                 Timeout = Timeout.InfiniteTimeSpan
             };
-            client.DefaultRequestHeaders.UserAgent.ParseAdd(BrowserUserAgent);
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
             return client;
         }
 

@@ -38,6 +38,7 @@ namespace V2SubAuto.Views
         private readonly LinkedList<string> _logBuffer = new();
         private readonly ConcurrentQueue<string> _pendingLogs = new();
         private readonly DispatcherTimer _logFlushTimer;
+        private readonly CancellationTokenSource _exitCts = new();
         private const int MaxLogLines = 800;
         private const int LogTrimHysteresis = 100;
 
@@ -88,6 +89,11 @@ namespace V2SubAuto.Views
                 NodesGrid.ItemsSource = nodes;
             });
 
+            if (_orchestrator.SurvivingNodes.Count > 0)
+            {
+                NodesGrid.ItemsSource = _orchestrator.SurvivingNodes;
+            }
+
             ApplySnapshot(_orchestrator.CurrentSnapshot);
         }
 
@@ -108,6 +114,8 @@ namespace V2SubAuto.Views
             else
             {
                 _logFlushTimer.Stop();
+                try { _exitCts.Cancel(); } catch { }
+                try { _exitCts.Dispose(); } catch { }
             }
         }
 
@@ -249,7 +257,7 @@ namespace V2SubAuto.Views
             if (!changed) return;
 
             bool hasSelection = TxtLogs.SelectionLength > 0;
-            if (_logBuffer.Count > MaxLogLines + LogTrimHysteresis)
+            if (!hasSelection && _logBuffer.Count > MaxLogLines + LogTrimHysteresis)
             {
                 while (_logBuffer.Count > MaxLogLines)
                 {
@@ -257,8 +265,7 @@ namespace V2SubAuto.Views
                 }
 
                 TxtLogs.Text = string.Join(Environment.NewLine, _logBuffer);
-                if (!hasSelection)
-                    TxtLogs.ScrollToEnd();
+                TxtLogs.ScrollToEnd();
             }
             else
             {
@@ -308,18 +315,36 @@ namespace V2SubAuto.Views
         {
             try
             {
-                _settings.Subscriptions = _subscriptions
-                    .Where(x => !string.IsNullOrWhiteSpace(x.Url))
-                    .Select(x => new SubscriptionSource
+                int invalidCount = 0;
+                var validSubs = new List<SubscriptionSource>();
+                foreach (var x in _subscriptions)
+                {
+                    var trimmedUrl = (x.Url ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(trimmedUrl))
+                        continue;
+
+                    if (!SubscriptionImportParser.TryParseHttpUrl(trimmedUrl, out _))
+                    {
+                        invalidCount++;
+                        continue;
+                    }
+
+                    validSubs.Add(new SubscriptionSource
                     {
                         Name = (x.Name ?? string.Empty).Trim(),
-                        Url = x.Url.Trim(),
+                        Url = trimmedUrl,
                         Enabled = x.Enabled
-                    })
-                    .ToList();
+                    });
+                }
 
+                _settings.Subscriptions = validSubs;
                 _settingsService.Save(_settings);
                 _orchestrator.UpdateSettings(_settings);
+
+                if (invalidCount > 0)
+                {
+                    LogWarning($"Ignored {invalidCount} subscription row(s) with invalid http:// or https:// URLs.");
+                }
 
                 if (logChange)
                 {
@@ -379,7 +404,7 @@ namespace V2SubAuto.Views
         private void BtnAddSub_Click(object sender, RoutedEventArgs e)
         {
             var url = TxtNewSubUrl.Text.Trim();
-            if (!SubscriptionImportParser.TryParseHttpUrl(url, out _))
+            if (!SubscriptionImportParser.TryParseHttpUrl(url, out var parsedUri))
             {
                 MessageBox.Show(
                     "Please enter a valid http:// or https:// subscription URL.",
@@ -406,7 +431,7 @@ namespace V2SubAuto.Views
             }
 
             var name = string.IsNullOrWhiteSpace(TxtNewSubName.Text)
-                ? $"Subscription {_subscriptions.Count + 1}"
+                ? SubscriptionImportParser.DeriveNameFromUri(parsedUri, _subscriptions.Count + 1)
                 : TxtNewSubName.Text.Trim();
 
             _subscriptions.Add(new SubscriptionSource { Name = name, Url = url, Enabled = true });
@@ -577,8 +602,11 @@ namespace V2SubAuto.Views
             {
                 var errors = new List<string>();
 
-                if (!int.TryParse(TxtIntervalMin.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var interval) || interval < 1)
-                    errors.Add("Refresh Interval (minutes) must be a whole number >= 1.");
+                if (!int.TryParse(TxtIntervalMin.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var interval) ||
+                    interval < 1 || interval > SettingsService.MaxRefreshIntervalMinutes)
+                {
+                    errors.Add($"Refresh Interval (minutes) must be a whole number between 1 and {SettingsService.MaxRefreshIntervalMinutes}.");
+                }
 
                 if (!int.TryParse(TxtLocalPort.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var port) || port < 1024 || port > 65535)
                     errors.Add("Local HTTP Port must be between 1024 and 65535.");
@@ -586,29 +614,50 @@ namespace V2SubAuto.Views
                 if (!int.TryParse(TxtMaxOutput.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var maxOut) || maxOut < 0)
                     errors.Add("Max Output Configs must be a whole number >= 0.");
 
-                if (!int.TryParse(TxtTcpingBatch.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var tcpBatch) || tcpBatch < 1)
-                    errors.Add("Tcping Batch Size must be a whole number >= 1.");
+                if (!int.TryParse(TxtTcpingBatch.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var tcpBatch) ||
+                    tcpBatch < 1 || tcpBatch > SettingsService.MaxTcpingBatchSize)
+                {
+                    errors.Add($"Tcping Batch Size must be a whole number between 1 and {SettingsService.MaxTcpingBatchSize}.");
+                }
 
-                if (!int.TryParse(TxtTcpingTimeout.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var tcpTimeout) || tcpTimeout < 1)
-                    errors.Add("Tcping Timeout (sec) must be a whole number >= 1.");
+                if (!int.TryParse(TxtTcpingTimeout.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var tcpTimeout) ||
+                    tcpTimeout < 1 || tcpTimeout > SettingsService.MaxTcpingTimeoutSeconds)
+                {
+                    errors.Add($"Tcping Timeout (sec) must be a whole number between 1 and {SettingsService.MaxTcpingTimeoutSeconds}.");
+                }
 
-                if (!int.TryParse(TxtRealPingBatch.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var rpBatch) || rpBatch < 1 || rpBatch > AppSettings.MaxRealPingBatchSize)
+                if (!int.TryParse(TxtRealPingBatch.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var rpBatch) ||
+                    rpBatch < 1 || rpBatch > AppSettings.MaxRealPingBatchSize)
+                {
                     errors.Add($"Real Delay Batch must be a whole number between 1 and {AppSettings.MaxRealPingBatchSize}.");
+                }
 
-                if (!int.TryParse(TxtRealPingTimeout.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var rpTimeout) || rpTimeout < 2)
-                    errors.Add("Real Delay Timeout (sec) must be a whole number >= 2.");
+                if (!int.TryParse(TxtRealPingTimeout.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var rpTimeout) ||
+                    rpTimeout < 2 || rpTimeout > SettingsService.MaxRealPingTimeoutSeconds)
+                {
+                    errors.Add($"Real Delay Timeout (sec) must be a whole number between 2 and {SettingsService.MaxRealPingTimeoutSeconds}.");
+                }
 
-                if (!int.TryParse(TxtMixedConcurrency.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mixConc) || mixConc < 1)
-                    errors.Add("Speedtest Concurrency must be a whole number >= 1.");
+                if (!int.TryParse(TxtMixedConcurrency.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mixConc) ||
+                    mixConc < 1 || mixConc > SettingsService.MaxMixedConcurrencyCount)
+                {
+                    errors.Add($"Speedtest Concurrency must be a whole number between 1 and {SettingsService.MaxMixedConcurrencyCount}.");
+                }
 
-                if (!int.TryParse(TxtSpeedTimeout.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var spTimeout) || spTimeout < 2)
-                    errors.Add("Speedtest Timeout (sec) must be a whole number >= 2.");
+                if (!int.TryParse(TxtSpeedTimeout.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var spTimeout) ||
+                    spTimeout < 2 || spTimeout > SettingsService.MaxSpeedTestTimeoutSeconds)
+                {
+                    errors.Add($"Speedtest Timeout (sec) must be a whole number between 2 and {SettingsService.MaxSpeedTestTimeoutSeconds}.");
+                }
 
                 if (!double.TryParse(TxtMinSpeed.Text.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out var minSp) || double.IsNaN(minSp) || double.IsInfinity(minSp) || minSp < 0)
                     errors.Add("Min Download Speed (MB/s) must be a number >= 0.");
 
-                if (!int.TryParse(TxtBatchDelay.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var batchDelay) || batchDelay < 0)
-                    errors.Add("Batch Delay (sec) must be a whole number >= 0.");
+                if (!int.TryParse(TxtBatchDelay.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var batchDelay) ||
+                    batchDelay < 0 || batchDelay > SettingsService.MaxBatchDelayIntervalSeconds)
+                {
+                    errors.Add($"Batch Delay (sec) must be a whole number between 0 and {SettingsService.MaxBatchDelayIntervalSeconds}.");
+                }
 
                 var pingUrl = CmbPingUrl.Text.Trim();
                 if (!SubscriptionImportParser.TryParseHttpUrl(pingUrl, out _))
@@ -617,6 +666,14 @@ namespace V2SubAuto.Views
                 var speedUrl = CmbSpeedUrl.Text.Trim();
                 if (!SubscriptionImportParser.TryParseHttpUrl(speedUrl, out _))
                     errors.Add("Download Speed Test URL must be a valid http:// or https:// URL.");
+
+                var xrayPathInput = TxtXrayPath.Text.Trim();
+                if (string.IsNullOrWhiteSpace(xrayPathInput))
+                    errors.Add("Xray Executable Path cannot be empty.");
+
+                var singboxPathInput = TxtSingboxPath.Text.Trim();
+                if (string.IsNullOrWhiteSpace(singboxPathInput))
+                    errors.Add("sing-box Executable Path cannot be empty.");
 
                 if (errors.Count > 0)
                 {
@@ -631,7 +688,7 @@ namespace V2SubAuto.Views
                 // Commit any pending subscription edits so Save Settings never overwrites them with stale data
                 CommitPendingSubsGridEdits();
                 _settings.Subscriptions = _subscriptions
-                    .Where(x => !string.IsNullOrWhiteSpace(x.Url))
+                    .Where(x => SubscriptionImportParser.TryParseHttpUrl(x.Url, out _))
                     .Select(x => new SubscriptionSource
                     {
                         Name = (x.Name ?? string.Empty).Trim(),
@@ -679,10 +736,8 @@ namespace V2SubAuto.Views
                 _settings.SpeedTestTimeoutSeconds = spTimeout;
                 _settings.MinDownloadSpeedMBps = minSp;
 
-                if (!string.IsNullOrWhiteSpace(TxtXrayPath.Text))
-                    _settings.XrayExecutablePath = TxtXrayPath.Text.Trim();
-                if (!string.IsNullOrWhiteSpace(TxtSingboxPath.Text))
-                    _settings.SingboxExecutablePath = TxtSingboxPath.Text.Trim();
+                _settings.XrayExecutablePath = xrayPathInput;
+                _settings.SingboxExecutablePath = singboxPathInput;
 
                 bool portWarning = false;
                 if (oldPort != _settings.LocalServerPort || oldAllowLan != _settings.AllowLanAccess || !wasServerRunning)
@@ -754,11 +809,21 @@ namespace V2SubAuto.Views
                     return;
                 }
 
-                var xrayPath = _settingsService.ResolvePath(_settings.XrayExecutablePath);
-                var sbPath = _settingsService.ResolvePath(_settings.SingboxExecutablePath);
+                var configuredXray = string.IsNullOrWhiteSpace(TxtXrayPath.Text)
+                    ? _settings.XrayExecutablePath
+                    : TxtXrayPath.Text.Trim();
+                var configuredSb = string.IsNullOrWhiteSpace(TxtSingboxPath.Text)
+                    ? _settings.SingboxExecutablePath
+                    : TxtSingboxPath.Text.Trim();
+                var useSystemProxy = ChkUseSystemProxy.IsChecked == true;
+
+                var xrayPath = _settingsService.ResolvePath(configuredXray);
+                var sbPath = _settingsService.ResolvePath(configuredSb);
 
                 var (xrayOk, sbOk) = await CoreDownloaderService.DownloadLatestCoresAsync(
-                    xrayPath, sbPath, msg => AppendLog($"[{DateTime.Now:HH:mm:ss}] {msg}"), CancellationToken.None, _settings.UseSystemProxyForDownloads);
+                    xrayPath, sbPath, msg => AppendLog($"[{DateTime.Now:HH:mm:ss}] {msg}"), _exitCts.Token, useSystemProxy);
+
+                if (_allowClose) return;
 
                 RefreshCoreStatus();
                 MessageBox.Show(
@@ -766,6 +831,10 @@ namespace V2SubAuto.Views
                     "V2SubAuto",
                     MessageBoxButton.OK,
                     xrayOk && sbOk ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            }
+            catch (OperationCanceledException) when (_allowClose)
+            {
+                // App is exiting
             }
             catch (Exception ex)
             {
@@ -778,8 +847,11 @@ namespace V2SubAuto.Views
             }
             finally
             {
-                BtnDownloadCores.Content = "Download / Update Latest Xray & sing-box";
-                BtnDownloadCores.IsEnabled = true;
+                if (!_allowClose)
+                {
+                    BtnDownloadCores.Content = "Download / Update Latest Xray & sing-box";
+                    BtnDownloadCores.IsEnabled = true;
+                }
             }
         }
 

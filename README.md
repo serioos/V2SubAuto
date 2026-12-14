@@ -2,8 +2,6 @@
 
 Lightweight, zero-dependency Windows 11 (.NET 8 WPF) system-tray app that automates the exact [v2rayN](https://github.com/2dust/v2rayN) subscription, deduplication, Tcping, Real Delay, Mixed Speedtest, and filtering pipeline, then serves the surviving fast configs on a local & LAN HTTP subscription URL.
 
-<img width="1046" height="713" alt="image" src="https://github.com/user-attachments/assets/53cf7e77-394b-4724-82d0-a17d4e06a061" />
-
 ## Automated Pipeline (Exact v2rayN Parity)
 
 1. **Windows 11 Auto-Start & Tray**: Registers under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (matching [AutoStartupHandler.cs](https://github.com/2dust/v2rayN/blob/master/v2rayN/ServiceLib/Handler/AutoStartupHandler.cs)), starts minimized in the system tray on login, and immediately kicks off a pipeline run.

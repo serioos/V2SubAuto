@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using V2SubAuto.Models;
@@ -11,13 +12,18 @@ namespace V2SubAuto.Services
 {
     public static class NodeParser
     {
+        private static readonly JsonSerializerOptions RelaxedJsonOptions = new()
+        {
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
         public static List<ProxyNode> ParseSubscriptionContent(string rawText, string sourceName)
         {
             var results = new List<ProxyNode>();
             if (string.IsNullOrWhiteSpace(rawText))
                 return results;
 
-            var trimmed = rawText.Trim().TrimStart('\uFEFF');
+            var trimmed = rawText.TrimStart('\uFEFF').Trim();
             string decoded = trimmed;
 
             // If it does not directly contain protocol schemes, try Base64 decoding
@@ -33,7 +39,7 @@ namespace V2SubAuto.Services
             var lines = decoded.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
             foreach (var rawLine in lines)
             {
-                var line = rawLine.Trim().TrimStart('\uFEFF');
+                var line = rawLine.TrimStart('\uFEFF').Trim();
                 if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
                     continue;
 
@@ -90,7 +96,7 @@ namespace V2SubAuto.Services
             using var doc = JsonDocument.Parse(jsonStr);
             var root = doc.RootElement;
 
-            var address = GetJsonString(root, "add");
+            var address = UnwrapIpv6(GetJsonString(root, "add").Trim());
             var port = GetJsonInt(root, "port");
             var id = GetJsonString(root, "id");
             if (string.IsNullOrWhiteSpace(address) || port <= 0 || string.IsNullOrWhiteSpace(id))
@@ -114,7 +120,7 @@ namespace V2SubAuto.Services
                 Port = port,
                 Password = id,
                 VmessAlterId = GetJsonInt(root, "aid"),
-                VmessSecurity = GetJsonString(root, "scy", "auto"),
+                VmessSecurity = GetJsonString(root, "scy", GetJsonString(root, "security", "auto")),
                 Network = net,
                 StreamSecurity = isTls ? "tls" : string.Empty,
                 Sni = isTls ? (!string.IsNullOrWhiteSpace(sni) ? sni : host) : string.Empty,
@@ -124,7 +130,7 @@ namespace V2SubAuto.Services
             };
 
             var grpcMode = string.Equals(net, "grpc", StringComparison.OrdinalIgnoreCase) ? headerType : string.Empty;
-            ApplyTransportFields(node, net, headerType, host, path, string.Empty, string.Empty, grpcMode, string.Empty);
+            ApplyTransportFields(node, net, headerType, host, path, string.Empty, string.Empty, grpcMode, string.Empty, string.Empty);
             return node;
         }
 
@@ -134,7 +140,8 @@ namespace V2SubAuto.Services
                 return null;
 
             var query = ParseQuery(queryPart);
-            var remarks = DecodeFragment(fragment, $"{host}:{port}");
+            var cleanHost = UnwrapIpv6(host);
+            var remarks = DecodeFragment(fragment, $"{cleanHost}:{port}");
             var net = NormalizeNetwork(GetQuery(query, "type", "tcp"));
             var security = GetQuery(query, "security", string.Empty).ToLowerInvariant();
             if (security == "none") security = string.Empty;
@@ -145,7 +152,7 @@ namespace V2SubAuto.Services
                 SourceName = sourceName,
                 Protocol = ProxyProtocol.Vless,
                 Remarks = remarks,
-                Address = UnwrapIpv6(host),
+                Address = cleanHost,
                 Port = port,
                 Password = SafeUnescape(userInfo),
                 VlessEncryption = GetQuery(query, "encryption", "none"),
@@ -170,7 +177,8 @@ namespace V2SubAuto.Services
                 GetQuery(query, "serviceName", string.Empty),
                 GetQuery(query, "authority", string.Empty),
                 GetQuery(query, "mode", string.Empty),
-                GetQuery(query, "extra", GetQuery(query, "seed", string.Empty)));
+                GetQuery(query, "extra", string.Empty),
+                GetQuery(query, "seed", string.Empty));
 
             return node;
         }
@@ -181,7 +189,8 @@ namespace V2SubAuto.Services
                 return null;
 
             var query = ParseQuery(queryPart);
-            var remarks = DecodeFragment(fragment, $"{host}:{port}");
+            var cleanHost = UnwrapIpv6(host);
+            var remarks = DecodeFragment(fragment, $"{cleanHost}:{port}");
             var net = NormalizeNetwork(GetQuery(query, "type", "tcp"));
             var security = GetQuery(query, "security", "tls").ToLowerInvariant();
             if (security == "none") security = string.Empty;
@@ -192,7 +201,7 @@ namespace V2SubAuto.Services
                 SourceName = sourceName,
                 Protocol = ProxyProtocol.Trojan,
                 Remarks = remarks,
-                Address = UnwrapIpv6(host),
+                Address = cleanHost,
                 Port = port,
                 Password = SafeUnescape(userInfo),
                 Flow = GetQuery(query, "flow", string.Empty),
@@ -216,7 +225,8 @@ namespace V2SubAuto.Services
                 GetQuery(query, "serviceName", string.Empty),
                 GetQuery(query, "authority", string.Empty),
                 GetQuery(query, "mode", string.Empty),
-                GetQuery(query, "extra", GetQuery(query, "seed", string.Empty)));
+                GetQuery(query, "extra", string.Empty),
+                GetQuery(query, "seed", string.Empty));
 
             return node;
         }
@@ -252,7 +262,10 @@ namespace V2SubAuto.Services
                 var hostPortPart = body[(atIdx + 1)..];
                 if (!userInfoPart.Contains(':'))
                 {
-                    userInfoPart = TryDecodeBase64(userInfoPart) ?? userInfoPart;
+                    var decodedUserInfo = TryDecodeBase64(userInfoPart);
+                    userInfoPart = !string.IsNullOrEmpty(decodedUserInfo) && decodedUserInfo.Contains(':')
+                        ? decodedUserInfo
+                        : SafeUnescape(userInfoPart);
                 }
                 else
                 {
@@ -284,13 +297,14 @@ namespace V2SubAuto.Services
                     return null;
             }
 
+            var cleanHost = UnwrapIpv6(host);
             return new ProxyNode
             {
                 RawUri = rawUri,
                 SourceName = sourceName,
                 Protocol = ProxyProtocol.Shadowsocks,
-                Remarks = string.IsNullOrWhiteSpace(remarks) ? $"{host}:{port}" : remarks,
-                Address = UnwrapIpv6(host),
+                Remarks = string.IsNullOrWhiteSpace(remarks) ? $"{cleanHost}:{port}" : remarks,
+                Address = cleanHost,
                 Port = port,
                 SsMethod = method,
                 SsPlugin = ssPlugin,
@@ -311,6 +325,10 @@ namespace V2SubAuto.Services
             var query = ParseQuery(queryPart);
             var cleanHost = UnwrapIpv6(host);
             var remarks = DecodeFragment(fragment, $"{cleanHost}:{port}");
+            var obfs = GetQuery(query, "obfs", string.Empty);
+            var salamanderPass = (string.IsNullOrEmpty(obfs) || obfs.Equals("salamander", StringComparison.OrdinalIgnoreCase))
+                ? GetQuery(query, "obfs-password", string.Empty)
+                : string.Empty;
 
             return new ProxyNode
             {
@@ -321,7 +339,7 @@ namespace V2SubAuto.Services
                 Address = cleanHost,
                 Port = port,
                 Password = SafeUnescape(userInfo),
-                SalamanderPass = GetQuery(query, "obfs-password", string.Empty),
+                SalamanderPass = salamanderPass,
                 StreamSecurity = "tls",
                 Sni = GetQuery(query, "sni", cleanHost),
                 Alpn = GetQuery(query, "alpn", string.Empty),
@@ -490,14 +508,25 @@ namespace V2SubAuto.Services
             if (TrySplitHostPort(hostPortPart, out host, out port))
                 return !string.IsNullOrWhiteSpace(host) && port > 0 && port <= 65535;
 
-            if (defaultPort > 0 && !string.IsNullOrWhiteSpace(hostPortPart))
+            var trimmedHostOnly = hostPortPart.Trim().TrimEnd('/');
+            if (defaultPort > 0 && !string.IsNullOrWhiteSpace(trimmedHostOnly) && IsHostWithoutPort(trimmedHostOnly))
             {
-                host = UnwrapIpv6(hostPortPart.Trim().TrimEnd('/'));
+                host = UnwrapIpv6(trimmedHostOnly);
                 port = defaultPort;
                 return !string.IsNullOrWhiteSpace(host);
             }
 
             return false;
+        }
+
+        private static bool IsHostWithoutPort(string candidate)
+        {
+            if (candidate.StartsWith('['))
+            {
+                return candidate.EndsWith(']') && candidate.IndexOf(']') == candidate.Length - 1;
+            }
+
+            return !candidate.Contains(':');
         }
 
         /// <summary>
@@ -538,7 +567,7 @@ namespace V2SubAuto.Services
                                 oldPs = jv.TryGetValue<string>(out var strPs) ? strPs : jv.ToJsonString();
                             }
                             jsonNode["ps"] = $"{oldPs} {tag}".Trim();
-                            var updated = Convert.ToBase64String(Encoding.UTF8.GetBytes(jsonNode.ToJsonString()));
+                            var updated = Convert.ToBase64String(Encoding.UTF8.GetBytes(jsonNode.ToJsonString(RelaxedJsonOptions)));
                             return "vmess://" + updated;
                         }
                     }
@@ -557,7 +586,7 @@ namespace V2SubAuto.Services
 
         private static void ApplyTransportFields(
             ProxyNode node, string net, string headerType, string host, string path,
-            string serviceName, string authority, string mode, string extraOrSeed)
+            string serviceName, string authority, string mode, string extra, string seed)
         {
             switch (net)
             {
@@ -577,7 +606,7 @@ namespace V2SubAuto.Services
                     node.Host = host;
                     node.Path = string.IsNullOrEmpty(path) ? "/" : path;
                     node.XhttpMode = mode;
-                    node.XhttpExtra = extraOrSeed;
+                    node.XhttpExtra = extra;
                     break;
                 case "grpc":
                     node.GrpcServiceName = !string.IsNullOrEmpty(serviceName) ? serviceName : path;
@@ -586,7 +615,7 @@ namespace V2SubAuto.Services
                     break;
                 case "kcp":
                     node.KcpHeaderType = headerType;
-                    node.KcpSeed = !string.IsNullOrEmpty(extraOrSeed) ? extraOrSeed : path;
+                    node.KcpSeed = !string.IsNullOrEmpty(seed) ? seed : path;
                     break;
                 default:
                     node.Host = host;
@@ -623,9 +652,10 @@ namespace V2SubAuto.Services
         {
             try
             {
-                var s = input.Trim().TrimStart('\uFEFF').Replace("\r", "").Replace("\n", "").Replace(" ", "");
+                var s = input.TrimStart('\uFEFF').Trim().Replace("\r", "").Replace("\n", "").Replace(" ", "");
                 s = s.Replace('-', '+').Replace('_', '/');
                 var mod = s.Length % 4;
+                if (mod == 1) return null;
                 if (mod > 0) s = s.PadRight(s.Length + (4 - mod), '=');
                 var bytes = Convert.FromBase64String(s);
                 return Encoding.UTF8.GetString(bytes);

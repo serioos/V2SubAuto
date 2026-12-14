@@ -40,7 +40,7 @@ namespace V2SubAuto.Services
 
             foreach (var rawLine in lines)
             {
-                var trimmed = (rawLine ?? string.Empty).Trim();
+                var trimmed = (rawLine ?? string.Empty).TrimStart('\uFEFF').Trim();
                 if (string.IsNullOrEmpty(trimmed))
                     continue;
 
@@ -96,10 +96,10 @@ namespace V2SubAuto.Services
                 return true;
             }
 
-            // Optional "Name | URL" or "Name<TAB>URL" format
+            // Optional "Name | URL" or "Name<TAB>URL" format (split on last separator so names may contain '|')
             foreach (var separator in Separators)
             {
-                int idx = cleaned.IndexOf(separator);
+                int idx = cleaned.LastIndexOf(separator);
                 if (idx > 0 && idx < cleaned.Length - 1)
                 {
                     var left = cleaned.Substring(0, idx).Trim();
@@ -155,7 +155,7 @@ namespace V2SubAuto.Services
             return trimmed;
         }
 
-        private static string DeriveNameFromUri(Uri uri, int fallbackIndex)
+        public static string DeriveNameFromUri(Uri uri, int fallbackIndex)
         {
             const int MaxNameLength = 48;
             var host = uri.Host;

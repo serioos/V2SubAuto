@@ -89,6 +89,8 @@ namespace V2SubAuto.Models
         public string EndpointDisplay => $"{Address}:{Port}";
         public string TcpingDisplay => TcpingMs > 0 ? $"{TcpingMs} ms" : "-";
         public string RealDelayDisplay => RealDelayMs > 0 ? $"{RealDelayMs} ms" : "-";
-        public string SpeedDisplay => DownloadSpeedMBps > 0 ? $"{DownloadSpeedMBps:0.0} MB/s" : "-";
+        public string SpeedDisplay => DownloadSpeedMBps > 0
+            ? (DownloadSpeedMBps < 0.1 ? $"{DownloadSpeedMBps:0.00} MB/s" : $"{DownloadSpeedMBps:0.0} MB/s")
+            : "-";
     }
 }

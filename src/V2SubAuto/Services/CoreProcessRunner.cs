@@ -67,8 +67,10 @@ namespace V2SubAuto.Services
     public sealed class CoreProcessRunner : IDisposable
     {
         private readonly string _tempDirectory;
-        private readonly IntPtr _jobHandle;
+        private readonly object _jobLock = new();
+        private IntPtr _jobHandle;
         private static readonly Regex AnsiEscapeRegex = new(@"\x1B\[[0-9;]*[A-Za-z]", RegexOptions.Compiled);
+        private static readonly Regex NodeIdentifierRegex = new(@"(?:proxy|mixed|relay)\d+|(?:outbound|endpoint|inbound)\[\d+\]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private bool _disposed;
 
         public CoreProcessRunner(string baseDirectory)
@@ -148,7 +150,12 @@ namespace V2SubAuto.Services
                             trimmed.Contains("infra/conf", StringComparison.OrdinalIgnoreCase) ||
                             trimmed.Contains("FATAL", StringComparison.OrdinalIgnoreCase))
                         {
-                            fatalLine = trimmed;
+                            // Keep the first fatal line, unless a later line specifically identifies a node tag/index
+                            if (fatalLine == null ||
+                                (!NodeIdentifierRegex.IsMatch(fatalLine) && NodeIdentifierRegex.IsMatch(trimmed)))
+                            {
+                                fatalLine = trimmed;
+                            }
                         }
                     }
                 }
@@ -173,9 +180,12 @@ namespace V2SubAuto.Services
                     return (null, "Process failed to start.");
                 }
 
-                if (_jobHandle != IntPtr.Zero)
+                lock (_jobLock)
                 {
-                    try { AssignProcessToJobObject(_jobHandle, proc.Handle); } catch { }
+                    if (_jobHandle != IntPtr.Zero)
+                    {
+                        try { AssignProcessToJobObject(_jobHandle, proc.Handle); } catch { }
+                    }
                 }
 
                 proc.BeginOutputReadLine();
@@ -234,12 +244,13 @@ namespace V2SubAuto.Services
 
                 if ((!firstReady || !lastReady) && probePort > 0)
                 {
+                    int missingPort = !firstReady ? firstProbePort : probePort;
                     KillAndWait(proc);
                     var err = await CaptureExitErrorAsync(proc, stdoutDone.Task, stderrDone.Task, outputLock, () => panicLine ?? fatalLine, () => lastNonWarningLine).ConfigureAwait(false);
                     proc.Dispose();
                     TryDelete(configPath);
                     PortAllocator.ReleasePorts(leasedPorts);
-                    return (null, $"Core did not open port {probePort} within {startupBudgetMs}ms ({err})");
+                    return (null, $"Core did not open port {missingPort} within {startupBudgetMs}ms ({err})");
                 }
 
                 return (new CoreProcessInstance(proc, configPath, leasedPorts), null);
@@ -312,6 +323,10 @@ namespace V2SubAuto.Services
                 await tcp.ConnectAsync("127.0.0.1", port, probeCts.Token).ConfigureAwait(false);
                 return true;
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
             catch
             {
                 return false;
@@ -333,11 +348,15 @@ namespace V2SubAuto.Services
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-            if (_jobHandle != IntPtr.Zero)
+            lock (_jobLock)
             {
-                try { CloseHandle(_jobHandle); } catch { }
+                if (_disposed) return;
+                _disposed = true;
+                if (_jobHandle != IntPtr.Zero)
+                {
+                    try { CloseHandle(_jobHandle); } catch { }
+                    _jobHandle = IntPtr.Zero;
+                }
             }
         }
 

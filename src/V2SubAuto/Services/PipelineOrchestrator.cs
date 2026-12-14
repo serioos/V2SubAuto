@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -29,7 +30,7 @@ namespace V2SubAuto.Services
 
         private AppSettings _settings;
         private PipelineSnapshot _snapshot = new();
-        private List<ProxyNode> _survivingNodes = new();
+        private IReadOnlyList<ProxyNode> _survivingNodes = Array.Empty<ProxyNode>();
 
         public event Action<PipelineSnapshot>? OnSnapshotChanged;
         public event Action<IReadOnlyList<ProxyNode>>? OnSurvivingNodesChanged;
@@ -43,7 +44,7 @@ namespace V2SubAuto.Services
             }
         }
 
-        public IReadOnlyList<ProxyNode> SurvivingNodes => _survivingNodes;
+        public IReadOnlyList<ProxyNode> SurvivingNodes => Volatile.Read(ref _survivingNodes);
 
         public PipelineOrchestrator(
             AppSettings settings,
@@ -59,8 +60,13 @@ namespace V2SubAuto.Services
             _runner = runner;
         }
 
-        public void InitializeCachedState(int servingCount, DateTime? lastCompletedUtc)
+        public void InitializeCachedState(int servingCount, DateTime? lastCompletedUtc, IReadOnlyList<ProxyNode>? cachedNodes = null)
         {
+            if (cachedNodes != null && cachedNodes.Count > 0)
+            {
+                Volatile.Write(ref _survivingNodes, cachedNodes);
+            }
+
             UpdateSnapshot(prev => prev with
             {
                 FinalSurvivingCount = Math.Max(0, servingCount),
@@ -69,12 +75,22 @@ namespace V2SubAuto.Services
                     ? $"Serving {servingCount} cached configs at {_server.SubscriptionUrl}"
                     : prev.DetailMessage
             });
+
+            if (cachedNodes != null && cachedNodes.Count > 0)
+            {
+                OnSurvivingNodesChanged?.Invoke(cachedNodes);
+            }
         }
 
         public void UpdateSettings(AppSettings settings)
         {
-            Volatile.Write(ref _settings, settings.Clone());
-            RestartScheduler();
+            var next = settings.Clone();
+            var prev = Interlocked.Exchange(ref _settings, next);
+            if (prev.AutoScheduleEnabled != next.AutoScheduleEnabled ||
+                prev.RefreshIntervalMinutes != next.RefreshIntervalMinutes)
+            {
+                RestartScheduler();
+            }
         }
 
         public void StartScheduler()
@@ -249,12 +265,12 @@ namespace V2SubAuto.Services
                 // 1. Fetch & parse all enabled subscription URLs (compressed, concurrency-limited, with retries)
                 var fetched = await FetchAllSubscriptionsAsync(subsSnapshot, s.UseSystemProxyForDownloads, ct).ConfigureAwait(false);
                 UpdateSnapshot(prev => prev with { FetchedCount = fetched.Count });
-                Log($"Fetched {fetched.Count} configs from {subsSnapshot.Count(x => x.Enabled && !string.IsNullOrWhiteSpace(x.Url))} active URL(s).");
+                Log($"Fetched {fetched.Count} configs from {subsSnapshot.Count(x => x.Enabled && SubscriptionImportParser.TryParseHttpUrl(x.Url, out _))} active URL(s).");
 
                 if (fetched.Count == 0)
                 {
                     Log("No configs fetched. Keeping previous subscription payload.");
-                    CompleteRun("Idle", "No configs fetched from subscription URLs.");
+                    CompleteRun("Idle", "No configs fetched from subscription URLs.", updateLastCompleted: false);
                     return;
                 }
 
@@ -292,7 +308,7 @@ namespace V2SubAuto.Services
                 if (current.Count == 0)
                 {
                     Log("0 structurally valid configs remained. Keeping previous subscription payload.");
-                    CompleteRun("Completed", "0 valid configs remained after pre-filtering (kept previous cache).");
+                    CompleteRun("Completed", "0 valid configs remained after pre-filtering (kept previous cache).", updateLastCompleted: true);
                     return;
                 }
 
@@ -321,7 +337,7 @@ namespace V2SubAuto.Services
                     if (current.Count == 0)
                     {
                         Log("0 configs passed Tcping. Keeping previous subscription payload.");
-                        CompleteRun("Completed", "0 configs passed Tcping (kept previous cache).");
+                        CompleteRun("Completed", "0 configs passed Tcping (kept previous cache).", updateLastCompleted: true);
                         return;
                     }
                 }
@@ -349,7 +365,7 @@ namespace V2SubAuto.Services
                     if (current.Count == 0)
                     {
                         Log("0 configs passed Real Delay. Keeping previous subscription payload.");
-                        CompleteRun("Completed", "0 configs passed Real Delay (kept previous cache).");
+                        CompleteRun("Completed", "0 configs passed Real Delay (kept previous cache).", updateLastCompleted: true);
                         return;
                     }
                 }
@@ -406,7 +422,7 @@ namespace V2SubAuto.Services
                 if (surviving.Count == 0)
                 {
                     Log("0 configs met the final filter criteria. Keeping previous subscription payload.");
-                    CompleteRun("Completed", "0 configs met speed filter (kept previous cache).");
+                    CompleteRun("Completed", "0 configs met speed filter (kept previous cache).", updateLastCompleted: true);
                     return;
                 }
 
@@ -418,17 +434,17 @@ namespace V2SubAuto.Services
                 PublishResults(surviving, s);
 
                 Log($"Pipeline finished! Serving {surviving.Count} configs at {_server.SubscriptionUrl}{lanSuffix}");
-                CompleteRun("Completed", $"Serving {surviving.Count} fast configs at {_server.SubscriptionUrl}{lanSuffix}");
+                CompleteRun("Completed", $"Serving {surviving.Count} fast configs at {_server.SubscriptionUrl}{lanSuffix}", updateLastCompleted: true);
             }
             catch (OperationCanceledException)
             {
                 Log("Pipeline run cancelled.");
-                CompleteRun("Cancelled", "Run was cancelled.");
+                CompleteRun("Cancelled", "Run was cancelled.", updateLastCompleted: false);
             }
             catch (Exception ex)
             {
                 Log($"Pipeline error: {ex.Message}");
-                CompleteRun("Error", ex.Message);
+                CompleteRun("Error", ex.Message, updateLastCompleted: false);
             }
             finally
             {
@@ -454,9 +470,21 @@ namespace V2SubAuto.Services
 
         private async Task<List<ProxyNode>> FetchAllSubscriptionsAsync(List<SubscriptionSource> subscriptions, bool useSystemProxy, CancellationToken ct)
         {
-            var enabled = subscriptions
-                .Where(sub => sub.Enabled && !string.IsNullOrWhiteSpace(sub.Url))
-                .ToList();
+            var enabled = new List<SubscriptionSource>();
+            foreach (var sub in subscriptions)
+            {
+                if (!sub.Enabled || string.IsNullOrWhiteSpace(sub.Url))
+                    continue;
+
+                var trimmedUrl = sub.Url.Trim();
+                if (!SubscriptionImportParser.TryParseHttpUrl(trimmedUrl, out _))
+                {
+                    Log($"Skipped invalid subscription URL for '{sub.Name}': {trimmedUrl}");
+                    continue;
+                }
+
+                enabled.Add(sub);
+            }
 
             if (enabled.Count == 0)
                 return new List<ProxyNode>();
@@ -568,23 +596,33 @@ namespace V2SubAuto.Services
         private static async Task<string> ReadContentWithLimitAsync(HttpContent content, int maxBytes, CancellationToken ct)
         {
             await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            using var ms = new MemoryStream();
-            var buffer = new byte[16384];
+            int initialCapacity = content.Headers.ContentLength is > 0 and <= MaxSubscriptionBytes
+                ? (int)content.Headers.ContentLength.Value
+                : 16384;
+            using var ms = new MemoryStream(initialCapacity);
+            var buffer = ArrayPool<byte>.Shared.Rent(16384);
             int total = 0;
 
-            while (true)
+            try
             {
-                int read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
-                if (read <= 0) break;
+                while (true)
+                {
+                    int read = await stream.ReadAsync(buffer.AsMemory(0, 16384), ct).ConfigureAwait(false);
+                    if (read <= 0) break;
 
-                total += read;
-                if (total > maxBytes)
-                    throw new InvalidOperationException($"Subscription payload exceeded {maxBytes / (1024 * 1024)} MB limit.");
+                    total += read;
+                    if (total > maxBytes)
+                        throw new InvalidOperationException($"Subscription payload exceeded {maxBytes / (1024 * 1024)} MB limit.");
 
-                ms.Write(buffer, 0, read);
+                    ms.Write(buffer, 0, read);
+                }
+
+                return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
             }
-
-            return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
 
         private static bool IsTransientHttpError(HttpRequestException ex)
@@ -598,7 +636,7 @@ namespace V2SubAuto.Services
 
         private void PublishResults(List<ProxyNode> surviving, AppSettings settings)
         {
-            _survivingNodes = surviving;
+            Volatile.Write(ref _survivingNodes, surviving);
             UpdateSnapshot(prev => prev with { FinalSurvivingCount = surviving.Count });
 
             var lines = surviving.Select(n => NodeParser.FormatExportUri(n, settings.AppendMetricsToRemarks));
@@ -608,7 +646,7 @@ namespace V2SubAuto.Services
             _server.UpdatePayload(rawPayload, base64Payload, surviving.Count, DateTime.UtcNow);
             _settingsService.SaveLastSubscription(rawPayload, base64Payload);
 
-            OnSurvivingNodesChanged?.Invoke(_survivingNodes);
+            OnSurvivingNodesChanged?.Invoke(surviving);
         }
 
         private void UpdateStage(string stage, string detail, double percent)
@@ -621,7 +659,7 @@ namespace V2SubAuto.Services
             });
         }
 
-        private void CompleteRun(string stage, string detail)
+        private void CompleteRun(string stage, string detail, bool updateLastCompleted)
         {
             UpdateSnapshot(prev => prev with
             {
@@ -629,7 +667,7 @@ namespace V2SubAuto.Services
                 CurrentStage = stage,
                 DetailMessage = detail,
                 ProgressPercent = stage == "Completed" ? 100 : 0,
-                LastCompletedUtc = DateTime.UtcNow
+                LastCompletedUtc = updateLastCompleted ? DateTime.UtcNow : prev.LastCompletedUtc
             });
         }
 

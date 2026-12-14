@@ -122,6 +122,11 @@ namespace V2SubAuto.Services
             "none", "srtp", "utp", "wechat-video", "dtls", "wireguard"
         };
 
+        private static readonly HashSet<string> ValidTuicCongestionControls = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "cubic", "new_reno", "bbr"
+        };
+
         /// <summary>
         /// Returns true if the server address is a loopback, private RFC1918, link-local, or local domain.
         /// Xray-core v26.7.11+ only permits unencrypted VLESS/Trojan to private addresses.
@@ -316,12 +321,11 @@ namespace V2SubAuto.Services
         }
 
         /// <summary>
-        /// Validates a VLESS "encryption" value exactly the way Xray-core's infra/conf/vless.go expects it.
-        /// Xray treats every dot-separated token shorter than 20 chars as padding; if no valid key token
-        /// follows (e.g. "mlkem768x25519plus.native.0rtt." or a truncated key) its padding math slices past
-        /// the end of the string and the whole core PANICS ("slice bounds out of range", then
-        /// "fatal error: panic holding locks") instead of returning a normal config error.
-        /// One such node in a batch kills the entire multi-inbound batch, so it must be rejected up front.
+        /// Validates a VLESS "encryption" value exactly the way Xray-core's infra/conf/vless.go and
+        /// Go's crypto/mlkem expect it. Rejects truncated/malformed keys, invalid padding specs, and
+        /// 1184-byte ML-KEM-768 keys whose 12-bit polynomial coefficients are >= q (3329), which
+        /// otherwise cause Xray to abort startup with "mlkem: invalid polynomial encoding" (or panic)
+        /// and tear down the entire multi-inbound batch.
         /// </summary>
         public static bool IsValidXrayVlessEncryption(string? encryption)
         {
@@ -338,39 +342,120 @@ namespace V2SubAuto.Services
                 return false;
 
             int i = 3;
-            // Leading short tokens are padding specs
-            while (i < parts.Length && parts[i].Length < 20) i++;
+            // Leading short tokens are optional padding/delay specs (probability-min-max)
+            while (i < parts.Length && parts[i].Length < 20)
+            {
+                if (!IsValidVlessPaddingSpec(parts[i]))
+                    return false;
+                i++;
+            }
+
             // At least one key token must remain, and every remaining token must be a valid key
             if (i >= parts.Length) return false;
             for (; i < parts.Length; i++)
             {
                 var token = parts[i];
                 if (token.Length < 20) return false;
-                if (!TryDecodeBase64Url(token, out var len) || (len != 32 && len != 1184))
+                if (!TryDecodeBase64Url(token, out var rawBytes))
                     return false;
+
+                if (rawBytes.Length == 32)
+                    continue;
+
+                if (rawBytes.Length == 1184)
+                {
+                    if (!IsValidMlKem768EncapsulationKey(rawBytes))
+                        return false;
+                    continue;
+                }
+
+                return false;
             }
             return true;
         }
 
-        private static bool TryDecodeBase64Url(string s, out int byteLength)
+        private static bool IsValidVlessPaddingSpec(string token)
         {
-            byteLength = 0;
-            foreach (var c in s)
+            var segs = token.Split('-');
+            if (segs.Length != 3)
+                return false;
+
+            if (!int.TryParse(segs[0], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var prob) ||
+                !int.TryParse(segs[1], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var min) ||
+                !int.TryParse(segs[2], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var max))
+                return false;
+
+            return prob <= 100 && min <= max;
+        }
+
+        /// <summary>
+        /// Validates a FIPS 203 ML-KEM-768 encapsulation key (1184 bytes = 3 * 384-byte polynomials + 32-byte seed).
+        /// Matches Go's crypto/mlkem.NewEncapsulationKey768 modulus check: every 12-bit coefficient in the
+        /// first 1152 bytes must be strictly less than q = 3329, otherwise Xray fails with
+        /// "mlkem: invalid polynomial encoding".
+        /// </summary>
+        private static bool IsValidMlKem768EncapsulationKey(byte[] key)
+        {
+            if (key.Length != 1184)
+                return false;
+
+            const int MlKemModulus = 3329;
+            for (int offset = 0; offset < 1152; offset += 3)
             {
-                bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
-                if (!ok) return false;
+                int b0 = key[offset];
+                int b1 = key[offset + 1];
+                int b2 = key[offset + 2];
+                int c0 = b0 | ((b1 & 0x0F) << 8);
+                int c1 = (b1 >> 4) | (b2 << 4);
+                if (c0 >= MlKemModulus || c1 >= MlKemModulus)
+                    return false;
             }
-            if (s.Length % 4 == 1) return false;
-            var b64 = s.Replace('-', '+').Replace('_', '/');
-            b64 = b64.PadRight(b64.Length + (4 - b64.Length % 4) % 4, '=');
+
+            return true;
+        }
+
+        private static bool TryDecodeBase64Url(string s, out byte[] bytes)
+        {
+            bytes = Array.Empty<byte>();
+            if (string.IsNullOrEmpty(s) || s.Length % 4 == 1)
+                return false;
+
+            int padLen = (4 - (s.Length % 4)) % 4;
+            int totalLen = s.Length + padLen;
+            char[]? rentedChars = null;
+            Span<char> chars = totalLen <= 2048
+                ? stackalloc char[totalLen]
+                : (rentedChars = System.Buffers.ArrayPool<char>.Shared.Rent(totalLen)).AsSpan(0, totalLen);
+
             try
             {
-                byteLength = Convert.FromBase64String(b64).Length;
+                for (int i = 0; i < s.Length; i++)
+                {
+                    char c = s[i];
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+                        chars[i] = c;
+                    else if (c == '-')
+                        chars[i] = '+';
+                    else if (c == '_')
+                        chars[i] = '/';
+                    else
+                        return false;
+                }
+                for (int i = s.Length; i < totalLen; i++)
+                    chars[i] = '=';
+
+                int maxByteLen = (totalLen / 4) * 3;
+                var buffer = new byte[maxByteLen];
+                if (!Convert.TryFromBase64Chars(chars, buffer, out int bytesWritten))
+                    return false;
+
+                bytes = bytesWritten == buffer.Length ? buffer : buffer[..bytesWritten];
                 return true;
             }
-            catch (FormatException)
+            finally
             {
-                return false;
+                if (rentedChars != null)
+                    System.Buffers.ArrayPool<char>.Shared.Return(rentedChars);
             }
         }
 
@@ -476,9 +561,14 @@ namespace V2SubAuto.Services
                     var relayAlloc = PortAllocator.AllocatePorts(1);
                     if (relayAlloc.Count == 0)
                     {
-                        unusedPorts.Add(port);
+                        // Release all ports for this batch so caller retries intact in smaller chunks
+                        PortAllocator.ReleasePorts(ports);
+                        PortAllocator.ReleasePorts(leasedPorts);
+                        PortAllocator.ReleasePorts(unusedPorts);
+                        testableNodes.Clear();
+                        leasedPorts.Clear();
                         portAllocationFailed = true;
-                        continue;
+                        return null;
                     }
                     relayPort = relayAlloc[0];
                     overrideAddr = "127.0.0.1";
@@ -913,7 +1003,7 @@ namespace V2SubAuto.Services
                 {
                     ["serverName"] = !string.IsNullOrEmpty(n.Sni) ? n.Sni : n.Address,
                     ["fingerprint"] = ValidFingerprints.Contains(n.Fingerprint) ? n.Fingerprint.ToLowerInvariant() : "chrome",
-                    ["publicKey"] = n.PublicKey.Trim(),
+                    ["publicKey"] = NormalizeRealityPublicKey(n.PublicKey),
                     ["shortId"] = shortId,
                     ["spiderX"] = string.IsNullOrEmpty(n.SpiderX) ? "/" : n.SpiderX
                 };
@@ -986,7 +1076,7 @@ namespace V2SubAuto.Services
                         try
                         {
                             var extraNode = JsonNode.Parse(n.XhttpExtra);
-                            if (extraNode != null) xh["extra"] = extraNode;
+                            if (extraNode is JsonObject) xh["extra"] = extraNode;
                         }
                         catch
                         {
@@ -1040,16 +1130,30 @@ namespace V2SubAuto.Services
                 {
                     if (string.Equals(n.RawHeaderType, "http", StringComparison.OrdinalIgnoreCase))
                     {
+                        var paths = new JsonArray();
+                        if (!string.IsNullOrWhiteSpace(n.Path))
+                        {
+                            foreach (var p in n.Path.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                                paths.Add(p);
+                        }
+                        if (paths.Count == 0) paths.Add("/");
+
                         var req = new JsonObject
                         {
-                            ["path"] = new JsonArray { string.IsNullOrEmpty(n.Path) ? "/" : n.Path }
+                            ["path"] = paths
                         };
-                        if (!string.IsNullOrEmpty(n.Host))
+                        if (!string.IsNullOrWhiteSpace(n.Host))
                         {
-                            req["headers"] = new JsonObject
+                            var hosts = new JsonArray();
+                            foreach (var h in n.Host.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                                hosts.Add(h);
+                            if (hosts.Count > 0)
                             {
-                                ["Host"] = new JsonArray { n.Host }
-                            };
+                                req["headers"] = new JsonObject
+                                {
+                                    ["Host"] = hosts
+                                };
+                            }
                         }
                         stream["tcpSettings"] = new JsonObject
                         {
@@ -1070,10 +1174,11 @@ namespace V2SubAuto.Services
         private static bool IsValidSs2022Password(string method, string password)
         {
             int expectedBytes = method.Contains("aes-128", StringComparison.OrdinalIgnoreCase) ? 16 : 32;
-            var parts = password.Split(':', StringSplitOptions.RemoveEmptyEntries);
+            var parts = password.Split(':');
             if (parts.Length == 0 || parts.Length > 2) return false;
             foreach (var p in parts)
             {
+                if (string.IsNullOrWhiteSpace(p)) return false;
                 try
                 {
                     var raw = Convert.FromBase64String(p.Trim());
@@ -1087,20 +1192,49 @@ namespace V2SubAuto.Services
             return true;
         }
 
-        private static bool IsValidRealityPublicKey(string? pbk)
+        private static bool TryDecodeBase64Key32(string? key, out byte[] raw)
         {
-            if (string.IsNullOrWhiteSpace(pbk)) return false;
-            try
+            raw = Array.Empty<byte>();
+            if (string.IsNullOrWhiteSpace(key)) return false;
+
+            var trimmed = key.AsSpan().Trim();
+            int mod = trimmed.Length % 4;
+            if (trimmed.Length == 0 || mod == 1 || trimmed.Length > 64) return false;
+
+            int padLen = mod == 0 ? 0 : 4 - mod;
+            int totalLen = trimmed.Length + padLen;
+            Span<char> chars = stackalloc char[totalLen];
+            for (int i = 0; i < trimmed.Length; i++)
             {
-                var s = pbk.Trim().Replace('-', '+').Replace('_', '/');
-                int mod = s.Length % 4;
-                if (mod > 0) s = s.PadRight(s.Length + (4 - mod), '=');
-                return Convert.FromBase64String(s).Length == 32;
+                char c = trimmed[i];
+                chars[i] = c switch
+                {
+                    '-' => '+',
+                    '_' => '/',
+                    _ => c
+                };
             }
-            catch
-            {
+            for (int i = trimmed.Length; i < totalLen; i++)
+                chars[i] = '=';
+
+            Span<byte> decoded = stackalloc byte[48];
+            if (!Convert.TryFromBase64Chars(chars, decoded, out int bytesWritten) || bytesWritten != 32)
                 return false;
+
+            raw = decoded[..32].ToArray();
+            return true;
+        }
+
+        private static bool IsValidRealityPublicKey(string? pbk)
+            => TryDecodeBase64Key32(pbk, out _);
+
+        private static string NormalizeRealityPublicKey(string pbk)
+        {
+            if (TryDecodeBase64Key32(pbk, out var raw))
+            {
+                return Convert.ToBase64String(raw).Replace('+', '-').Replace('/', '_').TrimEnd('=');
             }
+            return pbk.Trim().Replace('+', '-').Replace('/', '_').TrimEnd('=');
         }
 
         private static bool IsValidRealityShortId(string sid)
@@ -1116,19 +1250,13 @@ namespace V2SubAuto.Services
         }
 
         private static bool IsValidWgKey(string? key)
+            => TryDecodeBase64Key32(key, out _);
+
+        private static string NormalizeWgKey(string key)
         {
-            if (string.IsNullOrWhiteSpace(key)) return false;
-            try
-            {
-                var s = key.Trim().Replace('-', '+').Replace('_', '/');
-                int mod = s.Length % 4;
-                if (mod > 0) s = s.PadRight(s.Length + (4 - mod), '=');
-                return Convert.FromBase64String(s).Length == 32;
-            }
-            catch
-            {
-                return false;
-            }
+            return TryDecodeBase64Key32(key, out var raw)
+                ? Convert.ToBase64String(raw)
+                : key.Trim();
         }
 
         private static bool TryNormalizeCidr(string candidate, out string normalized)
@@ -1201,7 +1329,9 @@ namespace V2SubAuto.Services
                         ["server_port"] = n.Port,
                         ["uuid"] = n.Username,
                         ["password"] = n.Password,
-                        ["congestion_control"] = string.IsNullOrEmpty(n.CongestionControl) ? "bbr" : n.CongestionControl,
+                        ["congestion_control"] = !string.IsNullOrWhiteSpace(n.CongestionControl) && ValidTuicCongestionControls.Contains(n.CongestionControl.Trim())
+                            ? n.CongestionControl.Trim().ToLowerInvariant()
+                            : "bbr",
                         ["tls"] = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: true)
                     };
                 }
@@ -1362,7 +1492,7 @@ namespace V2SubAuto.Services
             {
                 ["address"] = n.Address,
                 ["port"] = n.Port,
-                ["public_key"] = n.PublicKey.Trim(),
+                ["public_key"] = NormalizeWgKey(n.PublicKey),
                 ["allowed_ips"] = new JsonArray("0.0.0.0/0", "::/0")
             };
 
@@ -1377,8 +1507,8 @@ namespace V2SubAuto.Services
                 ["type"] = "wireguard",
                 ["tag"] = tag,
                 ["address"] = addrs,
-                ["private_key"] = n.Password.Trim(),
-                ["mtu"] = n.WgMtu > 0 ? n.WgMtu : 1280,
+                ["private_key"] = NormalizeWgKey(n.Password),
+                ["mtu"] = n.WgMtu > 0 ? Math.Clamp(n.WgMtu, 1280, 65535) : 1280,
                 ["peers"] = new JsonArray { peer }
             };
         }

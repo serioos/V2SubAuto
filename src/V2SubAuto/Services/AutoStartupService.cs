@@ -18,15 +18,43 @@ namespace V2SubAuto.Services
         public static string GetRegistryValueName()
         {
             var baseDir = AppContext.BaseDirectory.TrimEnd('\\', '/').ToLowerInvariant();
-            var hash = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(baseDir)))[..8];
+            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(baseDir)))[..12];
             return $"V2SubAuto_{hash}";
+        }
+
+        private static string? TryGetLegacyMd5RegistryValueName()
+        {
+            try
+            {
+                var baseDir = AppContext.BaseDirectory.TrimEnd('\\', '/').ToLowerInvariant();
+                var hash = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(baseDir)))[..8];
+                return $"V2SubAuto_{hash}";
+            }
+            catch
+            {
+                // MD5 may be blocked when Windows FIPS 140-2 compliance policy is enabled
+                return null;
+            }
         }
 
         public static string GetExecutablePath()
         {
-            return Environment.ProcessPath
-                ?? Process.GetCurrentProcess().MainModule?.FileName
-                ?? Path.Combine(AppContext.BaseDirectory, "V2SubAuto.exe");
+            if (!string.IsNullOrWhiteSpace(Environment.ProcessPath))
+                return Environment.ProcessPath;
+
+            try
+            {
+                using var currentProcess = Process.GetCurrentProcess();
+                var mainModulePath = currentProcess.MainModule?.FileName;
+                if (!string.IsNullOrWhiteSpace(mainModulePath))
+                    return mainModulePath;
+            }
+            catch
+            {
+                // Fall back to default exe path
+            }
+
+            return Path.Combine(AppContext.BaseDirectory, "V2SubAuto.exe");
         }
 
         public static bool Apply(bool enable)
@@ -37,14 +65,24 @@ namespace V2SubAuto.Services
                 if (key == null) return false;
 
                 var name = GetRegistryValueName();
+                var legacyName = TryGetLegacyMd5RegistryValueName();
+
                 if (enable)
                 {
                     var exePath = GetExecutablePath();
                     key.SetValue(name, $"\"{exePath}\" --autostart", RegistryValueKind.String);
+                    if (!string.IsNullOrEmpty(legacyName) && !string.Equals(legacyName, name, StringComparison.Ordinal))
+                    {
+                        key.DeleteValue(legacyName, throwOnMissingValue: false);
+                    }
                 }
                 else
                 {
                     key.DeleteValue(name, throwOnMissingValue: false);
+                    if (!string.IsNullOrEmpty(legacyName))
+                    {
+                        key.DeleteValue(legacyName, throwOnMissingValue: false);
+                    }
                 }
                 return true;
             }

@@ -1,14 +1,24 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
+using System.Threading;
 using V2SubAuto.Models;
 
 namespace V2SubAuto.Services
 {
     public sealed class SettingsService
     {
+        public const int MaxRefreshIntervalMinutes = 10080; // 7 days
+        public const int MaxTcpingBatchSize = 5000;
+        public const int MaxTcpingTimeoutSeconds = 60;
+        public const int MaxRealPingTimeoutSeconds = 60;
+        public const int MaxBatchDelayIntervalSeconds = 300;
+        public const int MaxMixedConcurrencyCount = 64;
+        public const int MaxSpeedTestTimeoutSeconds = 120;
+
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
             WriteIndented = true,
@@ -46,22 +56,58 @@ namespace V2SubAuto.Services
                     if (loaded != null)
                     {
                         var defaultsRef = new AppSettings();
-                        loaded.Subscriptions ??= new();
-                        if (loaded.RefreshIntervalMinutes < 1) loaded.RefreshIntervalMinutes = defaultsRef.RefreshIntervalMinutes;
-                        if (loaded.TcpingBatchSize < 1) loaded.TcpingBatchSize = defaultsRef.TcpingBatchSize;
-                        if (loaded.TcpingTimeoutSeconds < 1) loaded.TcpingTimeoutSeconds = defaultsRef.TcpingTimeoutSeconds;
+                        loaded.Subscriptions = (loaded.Subscriptions ?? new())
+                            .Where(x => x != null)
+                            .ToList();
+
+                        if (loaded.RefreshIntervalMinutes < 1)
+                            loaded.RefreshIntervalMinutes = defaultsRef.RefreshIntervalMinutes;
+                        else if (loaded.RefreshIntervalMinutes > MaxRefreshIntervalMinutes)
+                            loaded.RefreshIntervalMinutes = MaxRefreshIntervalMinutes;
+
+                        if (loaded.TcpingBatchSize < 1)
+                            loaded.TcpingBatchSize = defaultsRef.TcpingBatchSize;
+                        else if (loaded.TcpingBatchSize > MaxTcpingBatchSize)
+                            loaded.TcpingBatchSize = MaxTcpingBatchSize;
+
+                        if (loaded.TcpingTimeoutSeconds < 1)
+                            loaded.TcpingTimeoutSeconds = defaultsRef.TcpingTimeoutSeconds;
+                        else if (loaded.TcpingTimeoutSeconds > MaxTcpingTimeoutSeconds)
+                            loaded.TcpingTimeoutSeconds = MaxTcpingTimeoutSeconds;
+
                         if (loaded.RealPingBatchSize < 1)
                             loaded.RealPingBatchSize = defaultsRef.RealPingBatchSize;
                         else if (loaded.RealPingBatchSize > AppSettings.MaxRealPingBatchSize)
                             loaded.RealPingBatchSize = AppSettings.MaxRealPingBatchSize;
-                        if (loaded.RealPingTimeoutSeconds < 2) loaded.RealPingTimeoutSeconds = defaultsRef.RealPingTimeoutSeconds;
-                        if (loaded.BatchDelayIntervalSeconds < 0) loaded.BatchDelayIntervalSeconds = 0;
-                        if (loaded.MixedConcurrencyCount < 1) loaded.MixedConcurrencyCount = defaultsRef.MixedConcurrencyCount;
-                        if (loaded.SpeedTestTimeoutSeconds < 2) loaded.SpeedTestTimeoutSeconds = defaultsRef.SpeedTestTimeoutSeconds;
+
+                        if (loaded.RealPingTimeoutSeconds < 2)
+                            loaded.RealPingTimeoutSeconds = defaultsRef.RealPingTimeoutSeconds;
+                        else if (loaded.RealPingTimeoutSeconds > MaxRealPingTimeoutSeconds)
+                            loaded.RealPingTimeoutSeconds = MaxRealPingTimeoutSeconds;
+
+                        if (loaded.BatchDelayIntervalSeconds < 0)
+                            loaded.BatchDelayIntervalSeconds = 0;
+                        else if (loaded.BatchDelayIntervalSeconds > MaxBatchDelayIntervalSeconds)
+                            loaded.BatchDelayIntervalSeconds = MaxBatchDelayIntervalSeconds;
+
+                        if (loaded.MixedConcurrencyCount < 1)
+                            loaded.MixedConcurrencyCount = defaultsRef.MixedConcurrencyCount;
+                        else if (loaded.MixedConcurrencyCount > MaxMixedConcurrencyCount)
+                            loaded.MixedConcurrencyCount = MaxMixedConcurrencyCount;
+
+                        if (loaded.SpeedTestTimeoutSeconds < 2)
+                            loaded.SpeedTestTimeoutSeconds = defaultsRef.SpeedTestTimeoutSeconds;
+                        else if (loaded.SpeedTestTimeoutSeconds > MaxSpeedTestTimeoutSeconds)
+                            loaded.SpeedTestTimeoutSeconds = MaxSpeedTestTimeoutSeconds;
+
                         if (double.IsNaN(loaded.MinDownloadSpeedMBps) || double.IsInfinity(loaded.MinDownloadSpeedMBps) || loaded.MinDownloadSpeedMBps < 0)
                             loaded.MinDownloadSpeedMBps = defaultsRef.MinDownloadSpeedMBps;
-                        if (loaded.MaxOutputConfigs < 0) loaded.MaxOutputConfigs = 0;
-                        if (loaded.LocalServerPort < 1024 || loaded.LocalServerPort > 65535) loaded.LocalServerPort = defaultsRef.LocalServerPort;
+                        if (loaded.MaxOutputConfigs < 0)
+                            loaded.MaxOutputConfigs = 0;
+                        if (loaded.LocalServerPort < 1024 || loaded.LocalServerPort > 65535)
+                            loaded.LocalServerPort = defaultsRef.LocalServerPort;
+                        if (!Enum.IsDefined(typeof(SortOrderMode), loaded.OutputSortMode))
+                            loaded.OutputSortMode = defaultsRef.OutputSortMode;
                         if (!SubscriptionImportParser.TryParseHttpUrl(loaded.RealPingTestUrl, out _))
                             loaded.RealPingTestUrl = defaultsRef.RealPingTestUrl;
                         if (!SubscriptionImportParser.TryParseHttpUrl(loaded.SpeedTestUrl, out _))
@@ -141,7 +187,19 @@ namespace V2SubAuto.Services
             try
             {
                 File.WriteAllText(tempPath, content);
-                File.Move(tempPath, targetPath, overwrite: true);
+
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        File.Move(tempPath, targetPath, overwrite: true);
+                        break;
+                    }
+                    catch (Exception ex) when (attempt < 3 && (ex is IOException || ex is UnauthorizedAccessException))
+                    {
+                        Thread.Sleep(25 * attempt);
+                    }
+                }
             }
             finally
             {

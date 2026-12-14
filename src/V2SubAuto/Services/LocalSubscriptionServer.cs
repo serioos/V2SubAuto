@@ -23,6 +23,7 @@ namespace V2SubAuto.Services
     public sealed class LocalSubscriptionServer : IDisposable
     {
         private const int MaxHeaderBytes = 16384;
+        private const int MaxConcurrentClients = 32;
 
         private static readonly string[] VirtualAdapterKeywords =
         {
@@ -31,13 +32,15 @@ namespace V2SubAuto.Services
             "loopback", "bluetooth", "zerotier", "hamachi", "radmin", "nordlynx", "proton"
         };
 
+        private readonly object _lifecycleLock = new();
+        private readonly SemaphoreSlim _clientGate = new(MaxConcurrentClients, MaxConcurrentClients);
         private TcpListener? _listener;
         private CancellationTokenSource? _cts;
         private Task? _loopTask;
 
         private readonly object _lock = new();
-        private string _base64Payload = string.Empty;
-        private string _rawPayload = string.Empty;
+        private byte[] _base64Bytes = Array.Empty<byte>();
+        private byte[] _rawBytes = Array.Empty<byte>();
         private int _configCount;
         private DateTime? _lastUpdatedUtc;
         private volatile bool _isRunning;
@@ -60,10 +63,12 @@ namespace V2SubAuto.Services
 
         public void UpdatePayload(string rawContent, string base64Content, int count, DateTime updatedUtc)
         {
+            var rawBytes = Encoding.UTF8.GetBytes(rawContent ?? string.Empty);
+            var base64Bytes = Encoding.UTF8.GetBytes(base64Content ?? string.Empty);
             lock (_lock)
             {
-                _rawPayload = rawContent;
-                _base64Payload = base64Content;
+                _rawBytes = rawBytes;
+                _base64Bytes = base64Bytes;
                 _configCount = count;
                 _lastUpdatedUtc = updatedUtc;
             }
@@ -71,56 +76,73 @@ namespace V2SubAuto.Services
 
         public bool Start(int port, bool allowLan = true)
         {
-            Stop();
-            Port = port;
-            AllowLanAccess = allowLan;
-            LanIpAddress = allowLan ? DetectPreferredLanIpv4() : null;
-
-            try
+            lock (_lifecycleLock)
             {
-                var bindAddress = allowLan ? IPAddress.Any : IPAddress.Loopback;
-                var listener = new TcpListener(bindAddress, port);
-                listener.Start();
+                StopInternal();
 
-                var cts = new CancellationTokenSource();
-                _listener = listener;
-                _cts = cts;
-                _isRunning = true;
-                _loopTask = Task.Run(() => ListenLoopAsync(listener, cts.Token));
-
-                if (allowLan)
+                var detectedLanIp = allowLan ? DetectPreferredLanIpv4() : null;
+                TcpListener? listener = null;
+                try
                 {
-                    var lanText = !string.IsNullOrEmpty(LanSubscriptionUrl)
-                        ? $" and LAN at {LanSubscriptionUrl}"
-                        : " (bound to 0.0.0.0 for LAN access)";
-                    OnLog?.Invoke($"Subscription server listening locally at {SubscriptionUrl}{lanText}");
-                }
-                else
-                {
-                    OnLog?.Invoke($"Local subscription server listening at {SubscriptionUrl} (localhost only)");
-                }
+                    var bindAddress = allowLan ? IPAddress.Any : IPAddress.Loopback;
+                    listener = new TcpListener(bindAddress, port);
+                    listener.Start();
 
-                return true;
-            }
-            catch (Exception ex)
-            {
-                OnLog?.Invoke($"Failed to start subscription server on port {port}: {ex.Message}");
-                Stop();
-                return false;
+                    var cts = new CancellationTokenSource();
+                    Port = port;
+                    AllowLanAccess = allowLan;
+                    LanIpAddress = detectedLanIp;
+                    _listener = listener;
+                    _cts = cts;
+                    _isRunning = true;
+                    _loopTask = Task.Run(() => ListenLoopAsync(listener, cts.Token));
+
+                    if (allowLan)
+                    {
+                        var lanText = !string.IsNullOrEmpty(LanSubscriptionUrl)
+                            ? $" and LAN at {LanSubscriptionUrl}"
+                            : " (bound to 0.0.0.0 for LAN access)";
+                        OnLog?.Invoke($"Subscription server listening locally at {SubscriptionUrl}{lanText}");
+                    }
+                    else
+                    {
+                        OnLog?.Invoke($"Local subscription server listening at {SubscriptionUrl} (localhost only)");
+                    }
+
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    try { listener?.Stop(); } catch { }
+                    OnLog?.Invoke($"Failed to start subscription server on port {port}: {ex.Message}");
+                    StopInternal();
+                    return false;
+                }
             }
         }
 
         public void Stop()
         {
+            lock (_lifecycleLock)
+            {
+                StopInternal();
+            }
+        }
+
+        private void StopInternal()
+        {
             _isRunning = false;
             var cts = _cts;
             var listener = _listener;
+            var loopTask = _loopTask;
             _cts = null;
             _listener = null;
+            _loopTask = null;
 
             try { cts?.Cancel(); } catch { }
             try { listener?.Stop(); } catch { }
-            cts?.Dispose();
+            try { loopTask?.Wait(500); } catch { }
+            try { cts?.Dispose(); } catch { }
         }
 
         private async Task ListenLoopAsync(TcpListener listener, CancellationToken ct)
@@ -144,10 +166,15 @@ namespace V2SubAuto.Services
 
         private async Task HandleClientAsync(TcpClient client, CancellationToken serverCt)
         {
+            bool acquired = false;
             using (client)
             {
                 try
                 {
+                    acquired = await _clientGate.WaitAsync(TimeSpan.FromSeconds(2), serverCt).ConfigureAwait(false);
+                    if (!acquired)
+                        return;
+
                     await using var stream = client.GetStream();
 
                     using var readCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
@@ -207,14 +234,14 @@ namespace V2SubAuto.Services
                         return;
                     }
 
-                    string body;
+                    byte[] bodyBytes;
                     string contentType = "text/plain; charset=utf-8";
 
                     if (path == "/raw")
                     {
                         lock (_lock)
                         {
-                            body = _rawPayload;
+                            bodyBytes = _rawBytes;
                         }
                     }
                     else if (path == "/status")
@@ -228,7 +255,7 @@ namespace V2SubAuto.Services
                         }
 
                         contentType = "application/json; charset=utf-8";
-                        body = JsonSerializer.Serialize(new
+                        var statusJson = JsonSerializer.Serialize(new
                         {
                             count,
                             lastUpdatedUtc,
@@ -236,12 +263,13 @@ namespace V2SubAuto.Services
                             subscriptionUrl = SubscriptionUrl,
                             lanSubscriptionUrl = LanSubscriptionUrl
                         });
+                        bodyBytes = Encoding.UTF8.GetBytes(statusJson);
                     }
                     else if (path == "" || path == "/sub")
                     {
                         lock (_lock)
                         {
-                            body = _base64Payload;
+                            bodyBytes = _base64Bytes;
                         }
                     }
                     else
@@ -256,7 +284,6 @@ namespace V2SubAuto.Services
                         return;
                     }
 
-                    var bodyBytes = Encoding.UTF8.GetBytes(body);
                     var headerText =
                         "HTTP/1.1 200 OK\r\n" +
                         $"Content-Type: {contentType}\r\n" +
@@ -276,7 +303,14 @@ namespace V2SubAuto.Services
                 }
                 catch
                 {
-                    // Ignore transient client disconnect / malformed request
+                    // Ignore transient client disconnect / malformed request / server shutdown
+                }
+                finally
+                {
+                    if (acquired)
+                    {
+                        try { _clientGate.Release(); } catch (ObjectDisposedException) { }
+                    }
                 }
             }
         }

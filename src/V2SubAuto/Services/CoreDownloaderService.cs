@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
@@ -71,18 +72,34 @@ namespace V2SubAuto.Services
                 }
 
                 log($"Checking latest release for {exeFileName}...");
-                var json = await http.GetStringAsync(releaseApiUrl, ct).ConfigureAwait(false);
+                string json;
+                using (var apiResp = await http.GetAsync(releaseApiUrl, ct).ConfigureAwait(false))
+                {
+                    if (apiResp.StatusCode == HttpStatusCode.Forbidden || apiResp.StatusCode == HttpStatusCode.TooManyRequests)
+                    {
+                        log($"GitHub API rate limit reached while checking {exeFileName} (HTTP {(int)apiResp.StatusCode}). Try again later or toggle 'Fetch configs & core downloads through system proxy / VPN'.");
+                        return false;
+                    }
+                    apiResp.EnsureSuccessStatusCode();
+                    json = await apiResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                }
+
                 using var doc = JsonDocument.Parse(json);
 
                 string? downloadUrl = null;
-                if (doc.RootElement.TryGetProperty("assets", out var assets))
+                if (doc.RootElement.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var asset in assets.EnumerateArray())
                     {
-                        var name = asset.GetProperty("name").GetString() ?? string.Empty;
-                        if (assetMatch(name))
+                        if (!asset.TryGetProperty("name", out var nameProp) || nameProp.ValueKind != JsonValueKind.String)
+                            continue;
+
+                        var name = nameProp.GetString() ?? string.Empty;
+                        if (assetMatch(name) &&
+                            asset.TryGetProperty("browser_download_url", out var urlProp) &&
+                            urlProp.ValueKind == JsonValueKind.String)
                         {
-                            downloadUrl = asset.GetProperty("browser_download_url").GetString();
+                            downloadUrl = urlProp.GetString();
                             break;
                         }
                     }
@@ -127,6 +144,11 @@ namespace V2SubAuto.Services
 
                 log($"Installed {exeFileName} -> {fullTargetPath}");
                 return true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                log($"Download of {exeFileName} cancelled.");
+                return false;
             }
             catch (Exception ex)
             {
