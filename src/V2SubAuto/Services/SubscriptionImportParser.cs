@@ -96,21 +96,29 @@ namespace V2SubAuto.Services
                 return true;
             }
 
-            // Optional "Name | URL" or "Name<TAB>URL" format (split on last separator so names may contain '|')
+            // Optional "Name | URL" or "Name<TAB>URL" format (scan separators right-to-left so both names and URL query strings may contain '|')
             foreach (var separator in Separators)
             {
-                int idx = cleaned.LastIndexOf(separator);
-                if (idx > 0 && idx < cleaned.Length - 1)
+                int searchFrom = cleaned.Length - 1;
+                while (searchFrom > 0)
                 {
-                    var left = cleaned.Substring(0, idx).Trim();
-                    var right = cleaned.Substring(idx + 1).Trim();
-                    if (TryParseHttpUrl(right, out var sepUri))
+                    int idx = cleaned.LastIndexOf(separator, searchFrom);
+                    if (idx <= 0) break;
+
+                    if (idx < cleaned.Length - 1)
                     {
-                        customName = left;
-                        url = right;
-                        uri = sepUri;
-                        return true;
+                        var left = cleaned.Substring(0, idx).Trim();
+                        var right = cleaned.Substring(idx + 1).Trim();
+                        if (TryParseHttpUrl(right, out var sepUri))
+                        {
+                            customName = left;
+                            url = right;
+                            uri = sepUri;
+                            return true;
+                        }
                     }
+
+                    searchFrom = idx - 1;
                 }
             }
 

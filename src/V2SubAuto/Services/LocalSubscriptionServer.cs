@@ -43,8 +43,12 @@ namespace V2SubAuto.Services
         private byte[] _rawBytes = Array.Empty<byte>();
         private int _configCount;
         private DateTime? _lastUpdatedUtc;
+        private string _profileTitle = "V2SubAuto";
         private volatile bool _isRunning;
+        private bool _networkSubscribed;
+        private bool _disposed;
 
+        public string ServerDisplayName { get; set; } = "Subscription server";
         public int Port { get; private set; }
         public bool AllowLanAccess { get; private set; }
         public bool IsRunning => _isRunning;
@@ -60,6 +64,16 @@ namespace V2SubAuto.Services
             : null;
 
         public event Action<string>? OnLog;
+        public event Action? OnNetworkChanged;
+
+        public void SetProfileTitle(string? title)
+        {
+            var sanitized = SanitizeHeaderTitle(title);
+            lock (_lock)
+            {
+                _profileTitle = sanitized;
+            }
+        }
 
         public void UpdatePayload(string rawContent, string base64Content, int count, DateTime updatedUtc)
         {
@@ -97,16 +111,22 @@ namespace V2SubAuto.Services
                     _isRunning = true;
                     _loopTask = Task.Run(() => ListenLoopAsync(listener, cts.Token));
 
+                    if (allowLan && !_networkSubscribed)
+                    {
+                        NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+                        _networkSubscribed = true;
+                    }
+
                     if (allowLan)
                     {
                         var lanText = !string.IsNullOrEmpty(LanSubscriptionUrl)
                             ? $" and LAN at {LanSubscriptionUrl}"
                             : " (bound to 0.0.0.0 for LAN access)";
-                        OnLog?.Invoke($"Subscription server listening locally at {SubscriptionUrl}{lanText}");
+                        OnLog?.Invoke($"{ServerDisplayName} listening locally at {SubscriptionUrl}{lanText}");
                     }
                     else
                     {
-                        OnLog?.Invoke($"Local subscription server listening at {SubscriptionUrl} (localhost only)");
+                        OnLog?.Invoke($"{ServerDisplayName} listening at {SubscriptionUrl} (localhost only)");
                     }
 
                     return true;
@@ -114,7 +134,7 @@ namespace V2SubAuto.Services
                 catch (Exception ex)
                 {
                     try { listener?.Stop(); } catch { }
-                    OnLog?.Invoke($"Failed to start subscription server on port {port}: {ex.Message}");
+                    OnLog?.Invoke($"Failed to start {ServerDisplayName} on port {port}: {ex.Message}");
                     StopInternal();
                     return false;
                 }
@@ -129,9 +149,39 @@ namespace V2SubAuto.Services
             }
         }
 
+        private void OnNetworkAddressChanged(object? sender, EventArgs e)
+        {
+            string? nextIp;
+            bool changed = false;
+            lock (_lifecycleLock)
+            {
+                if (_disposed || !_isRunning || !AllowLanAccess)
+                    return;
+
+                nextIp = DetectPreferredLanIpv4();
+                if (!string.Equals(LanIpAddress, nextIp, StringComparison.Ordinal))
+                {
+                    LanIpAddress = nextIp;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                if (!string.IsNullOrEmpty(LanSubscriptionUrl))
+                    OnLog?.Invoke($"{ServerDisplayName} LAN IP updated: {LanSubscriptionUrl}");
+                OnNetworkChanged?.Invoke();
+            }
+        }
+
         private void StopInternal()
         {
             _isRunning = false;
+            if (_networkSubscribed)
+            {
+                try { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; } catch { }
+                _networkSubscribed = false;
+            }
             var cts = _cts;
             var listener = _listener;
             var loopTask = _loopTask;
@@ -236,12 +286,14 @@ namespace V2SubAuto.Services
 
                     byte[] bodyBytes;
                     string contentType = "text/plain; charset=utf-8";
+                    string profileTitle;
 
                     if (path == "/raw")
                     {
                         lock (_lock)
                         {
                             bodyBytes = _rawBytes;
+                            profileTitle = _profileTitle;
                         }
                     }
                     else if (path == "/status")
@@ -252,6 +304,7 @@ namespace V2SubAuto.Services
                         {
                             count = _configCount;
                             lastUpdatedUtc = _lastUpdatedUtc;
+                            profileTitle = _profileTitle;
                         }
 
                         contentType = "application/json; charset=utf-8";
@@ -270,6 +323,7 @@ namespace V2SubAuto.Services
                         lock (_lock)
                         {
                             bodyBytes = _base64Bytes;
+                            profileTitle = _profileTitle;
                         }
                     }
                     else
@@ -288,7 +342,7 @@ namespace V2SubAuto.Services
                         "HTTP/1.1 200 OK\r\n" +
                         $"Content-Type: {contentType}\r\n" +
                         $"Content-Length: {bodyBytes.Length}\r\n" +
-                        "Profile-Title: V2SubAuto\r\n" +
+                        $"Profile-Title: {profileTitle}\r\n" +
                         "Cache-Control: no-cache\r\n" +
                         "Access-Control-Allow-Origin: *\r\n" +
                         "Connection: close\r\n\r\n";
@@ -313,6 +367,20 @@ namespace V2SubAuto.Services
                     }
                 }
             }
+        }
+
+        private static string SanitizeHeaderTitle(string? title)
+        {
+            if (string.IsNullOrWhiteSpace(title))
+                return "V2SubAuto";
+
+            var trimmed = title.Trim();
+            bool isAsciiSafe = trimmed.All(c => c >= 32 && c <= 126 && c != '\r' && c != '\n');
+            if (isAsciiSafe)
+                return trimmed;
+
+            // Standard V2RayN/Clash base64 Profile-Title format for non-ASCII names
+            return "base64:" + Convert.ToBase64String(Encoding.UTF8.GetBytes(trimmed));
         }
 
         private static async Task<string?> ReadRequestLineAsync(NetworkStream stream, CancellationToken ct)
@@ -455,6 +523,15 @@ namespace V2SubAuto.Services
             return b[0] == 169 && b[1] == 254;
         }
 
-        public void Dispose() => Stop();
+        public void Dispose()
+        {
+            lock (_lifecycleLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                StopInternal();
+                try { _clientGate.Dispose(); } catch { }
+            }
+        }
     }
 }

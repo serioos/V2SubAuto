@@ -47,11 +47,14 @@ namespace V2SubAuto.Services
 
         public AppSettings Load()
         {
+            bool fileExists = File.Exists(SettingsPath);
+            bool shouldSaveDefaults = !fileExists;
+
             try
             {
-                if (File.Exists(SettingsPath))
+                if (fileExists)
                 {
-                    var json = File.ReadAllText(SettingsPath);
+                    string json = ReadAllTextWithRetry(SettingsPath);
                     var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
                     if (loaded != null)
                     {
@@ -106,6 +109,12 @@ namespace V2SubAuto.Services
                             loaded.MaxOutputConfigs = 0;
                         if (loaded.LocalServerPort < 1024 || loaded.LocalServerPort > 65535)
                             loaded.LocalServerPort = defaultsRef.LocalServerPort;
+                        if (loaded.ShareServerPort < 1024 || loaded.ShareServerPort > 65535)
+                            loaded.ShareServerPort = defaultsRef.ShareServerPort;
+                        if (loaded.ShareServerPort == loaded.LocalServerPort)
+                            loaded.ShareServerPort = loaded.LocalServerPort < 65535 ? loaded.LocalServerPort + 1 : loaded.LocalServerPort - 1;
+                        loaded.V2RayNConfigFolder = (loaded.V2RayNConfigFolder ?? string.Empty).Trim();
+                        loaded.V2RayNSubscriptionGroup = (loaded.V2RayNSubscriptionGroup ?? string.Empty).Trim();
                         if (!Enum.IsDefined(typeof(SortOrderMode), loaded.OutputSortMode))
                             loaded.OutputSortMode = defaultsRef.OutputSortMode;
                         if (!SubscriptionImportParser.TryParseHttpUrl(loaded.RealPingTestUrl, out _))
@@ -120,14 +129,52 @@ namespace V2SubAuto.Services
                     }
                 }
             }
+            catch (JsonException)
+            {
+                // Back up corrupt settings file before replacing with defaults
+                TryBackupCorruptSettings(SettingsPath);
+                shouldSaveDefaults = true;
+            }
             catch
             {
-                // Fall back to default settings if file is corrupted
+                // Transient I/O or permission error: use defaults in memory without overwriting existing settings.json
+                shouldSaveDefaults = !fileExists;
             }
 
             var defaults = new AppSettings();
-            Save(defaults);
+            if (shouldSaveDefaults)
+            {
+                try { Save(defaults); } catch { }
+            }
             return defaults;
+        }
+
+        private static string ReadAllTextWithRetry(string path)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return File.ReadAllText(path);
+                }
+                catch (IOException) when (attempt < 3)
+                {
+                    Thread.Sleep(50 * attempt);
+                }
+            }
+        }
+
+        private static void TryBackupCorruptSettings(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    var backupPath = $"{path}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmss}.bak";
+                    File.Copy(path, backupPath, overwrite: true);
+                }
+            }
+            catch { }
         }
 
         public void Save(AppSettings settings)
@@ -145,8 +192,8 @@ namespace V2SubAuto.Services
             if (string.IsNullOrWhiteSpace(configuredPath))
                 return string.Empty;
 
-            return Path.IsPathRooted(configuredPath)
-                ? configuredPath
+            return Path.IsPathFullyQualified(configuredPath)
+                ? Path.GetFullPath(configuredPath)
                 : Path.GetFullPath(Path.Combine(BaseDirectory, configuredPath));
         }
 

@@ -33,9 +33,11 @@
                         </Border>
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,6,0,0" VerticalAlignment="Center">
-                        <TextBlock Text="Local URL: " Foreground="{StaticResource TextMuted}" FontSize="12.5" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="TxtSubUrl" Text="http://127.0.0.1:18080/sub" Foreground="#60A5FA" FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center"/>
-                        <Button Content="Copy URL" Style="{StaticResource SecondaryButton}" Padding="8,3" Margin="10,0,0,0" FontSize="11.5" Click="BtnCopySubUrl_Click"/>
+                        <TextBlock Text="Share URL: " Foreground="{StaticResource TextMuted}" FontSize="12.5" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtShareUrl" Text="Detecting LAN IP..." Foreground="#60A5FA" FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center"/>
+                        <Button x:Name="BtnCopyShareUrl" Content="Copy Share URL" Style="{StaticResource SecondaryButton}" Padding="8,3" Margin="10,0,0,0" FontSize="11.5" Click="BtnCopyShareUrl_Click"/>
+                        <Button x:Name="BtnConfigureShareUrl" Content="Configure..." Style="{StaticResource SecondaryButton}" Padding="8,3" Margin="6,0,0,0" FontSize="11.5" Click="BtnConfigureShareUrl_Click" ToolTip="Select V2RayN config folder (guiNDB.db &amp; guiNConfig.json) and subscription group to share"/>
+                        <TextBlock x:Name="TxtShareUrlMeta" Text="" Foreground="{StaticResource TextMuted}" FontSize="11.5" Margin="10,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
                     <StackPanel x:Name="LanUrlPanel" Orientation="Horizontal" Margin="0,4,0,0" VerticalAlignment="Center">
                         <TextBlock Text="LAN URL: " Foreground="{StaticResource TextMuted}" FontSize="12.5" VerticalAlignment="Center"/>

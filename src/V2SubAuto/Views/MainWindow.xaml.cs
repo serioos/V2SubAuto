@@ -25,12 +25,14 @@ namespace V2SubAuto.Views
         private static readonly SolidColorBrush BrushCoreMissing = CreateFrozenBrush(251, 191, 36);
         private static readonly SolidColorBrush BrushBadgeRunning = CreateFrozenBrush(30, 58, 95);
         private static readonly SolidColorBrush BrushBadgeIdle = CreateFrozenBrush(15, 46, 34);
+        private static readonly SolidColorBrush BrushShareActive = CreateFrozenBrush(96, 165, 250);
         private static readonly SolidColorBrush BrushLanActive = CreateFrozenBrush(52, 211, 153);
         private static readonly SolidColorBrush BrushLanMuted = CreateFrozenBrush(148, 163, 184);
 
         private AppSettings _settings;
         private readonly SettingsService _settingsService;
         private readonly LocalSubscriptionServer _localServer;
+        private readonly V2RayNShareService _shareService;
         private readonly PipelineOrchestrator _orchestrator;
         private readonly Action _exitAction;
 
@@ -44,6 +46,9 @@ namespace V2SubAuto.Views
 
         private bool _allowClose;
         private bool _isCommittingSubEdit;
+        private bool _logTrimDeferred;
+        private bool _subSavePending;
+        private bool _subSaveLogPending;
 
         private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
         {
@@ -56,6 +61,7 @@ namespace V2SubAuto.Views
             AppSettings settings,
             SettingsService settingsService,
             LocalSubscriptionServer localServer,
+            V2RayNShareService shareService,
             PipelineOrchestrator orchestrator,
             Action exitAction)
         {
@@ -64,6 +70,7 @@ namespace V2SubAuto.Views
             _settings = settings;
             _settingsService = settingsService;
             _localServer = localServer;
+            _shareService = shareService;
             _orchestrator = orchestrator;
             _exitAction = exitAction;
 
@@ -80,7 +87,10 @@ namespace V2SubAuto.Views
             LoadSettingsIntoUi();
             RefreshCoreStatus();
 
-            _localServer.OnLog += AppendLog;
+            _localServer.OnLog += msg => AppendLog($"[{DateTime.Now:HH:mm:ss}] {msg}");
+            _localServer.OnNetworkChanged += () => Dispatcher.BeginInvoke(UpdateSubscriptionUrlDisplay);
+            _shareService.OnLog += AppendLog;
+            _shareService.OnStatusChanged += () => Dispatcher.BeginInvoke(UpdateSubscriptionUrlDisplay);
             _orchestrator.OnLog += AppendLog;
             _orchestrator.OnSnapshotChanged += snapshot => Dispatcher.BeginInvoke(() => ApplySnapshot(snapshot));
             _orchestrator.OnSurvivingNodesChanged += nodes => Dispatcher.BeginInvoke(() =>
@@ -99,6 +109,11 @@ namespace V2SubAuto.Views
 
         public void AllowClose() => _allowClose = true;
 
+        public void LogRaw(string formattedLine)
+        {
+            AppendLog(formattedLine);
+        }
+
         public void LogWarning(string message)
         {
             AppendLog($"[{DateTime.Now:HH:mm:ss}] WARNING: {message}");
@@ -115,15 +130,55 @@ namespace V2SubAuto.Views
             {
                 _logFlushTimer.Stop();
                 try { _exitCts.Cancel(); } catch { }
-                try { _exitCts.Dispose(); } catch { }
             }
         }
 
         private void UpdateSubscriptionUrlDisplay()
         {
-            TxtSubUrl.Text = _localServer.SubscriptionUrl;
+            if (!_shareService.IsConfigured)
+            {
+                TxtShareUrl.Text = "Not configured";
+                TxtShareUrl.Foreground = BrushLanMuted;
+                BtnCopyShareUrl.IsEnabled = false;
+                TxtShareUrlMeta.Text = "(Click Configure... to share a V2RayN group)";
+                TxtShareUrlMeta.Foreground = BrushLanMuted;
+            }
+            else if (!_shareService.IsRunning)
+            {
+                TxtShareUrl.Text = $"Port {_shareService.Port} unavailable";
+                TxtShareUrl.Foreground = BrushLanMuted;
+                BtnCopyShareUrl.IsEnabled = false;
+                TxtShareUrlMeta.Text = "(Change Share URL port in Configure...)";
+                TxtShareUrlMeta.Foreground = BrushCoreMissing;
+            }
+            else
+            {
+                TxtShareUrl.Text = _shareService.ShareUrl;
+                TxtShareUrl.Foreground = BrushShareActive;
+                BtnCopyShareUrl.IsEnabled = true;
 
-            if (!_localServer.AllowLanAccess)
+                if (!string.IsNullOrEmpty(_shareService.LastError))
+                {
+                    TxtShareUrlMeta.Text = $"({_shareService.LastError})";
+                    TxtShareUrlMeta.Foreground = BrushCoreMissing;
+                }
+                else
+                {
+                    var groupLabel = string.IsNullOrWhiteSpace(_shareService.ResolvedGroupName)
+                        ? _shareService.GroupName
+                        : _shareService.ResolvedGroupName;
+                    TxtShareUrlMeta.Text = $"({groupLabel} · {_shareService.SharedConfigCount} config(s))";
+                    TxtShareUrlMeta.Foreground = BrushLanMuted;
+                }
+            }
+
+            if (!_localServer.IsRunning)
+            {
+                TxtLanSubUrl.Text = $"Port {_settings.LocalServerPort} unavailable (change in Settings)";
+                TxtLanSubUrl.Foreground = BrushCoreMissing;
+                BtnCopyLanUrl.IsEnabled = false;
+            }
+            else if (!_localServer.AllowLanAccess)
             {
                 TxtLanSubUrl.Text = "Disabled (enable in Settings)";
                 TxtLanSubUrl.Foreground = BrushLanMuted;
@@ -196,8 +251,10 @@ namespace V2SubAuto.Views
 
         private void RefreshCoreStatus()
         {
-            var xrayPath = _settingsService.ResolvePath(_settings.XrayExecutablePath);
-            var sbPath = _settingsService.ResolvePath(_settings.SingboxExecutablePath);
+            var configuredXray = string.IsNullOrWhiteSpace(TxtXrayPath.Text) ? _settings.XrayExecutablePath : TxtXrayPath.Text.Trim();
+            var configuredSb = string.IsNullOrWhiteSpace(TxtSingboxPath.Text) ? _settings.SingboxExecutablePath : TxtSingboxPath.Text.Trim();
+            var xrayPath = _settingsService.ResolvePath(configuredXray);
+            var sbPath = _settingsService.ResolvePath(configuredSb);
             bool xrayOk = File.Exists(xrayPath);
             bool sbOk = File.Exists(sbPath);
 
@@ -239,7 +296,7 @@ namespace V2SubAuto.Views
 
         private void FlushPendingLogs()
         {
-            if (_pendingLogs.IsEmpty) return;
+            if (_pendingLogs.IsEmpty && !_logTrimDeferred) return;
 
             var sb = new StringBuilder();
             bool hadExisting = _logBuffer.Count > 0;
@@ -254,20 +311,27 @@ namespace V2SubAuto.Views
                 changed = true;
             }
 
-            if (!changed) return;
-
             bool hasSelection = TxtLogs.SelectionLength > 0;
-            if (!hasSelection && _logBuffer.Count > MaxLogLines + LogTrimHysteresis)
+            if (!changed && !(_logTrimDeferred && !hasSelection))
+                return;
+
+            // Always bound _logBuffer in memory even while text is selected
+            if (_logBuffer.Count > MaxLogLines + LogTrimHysteresis)
             {
                 while (_logBuffer.Count > MaxLogLines)
                 {
                     _logBuffer.RemoveFirst();
                 }
+                _logTrimDeferred = true;
+            }
 
+            if (!hasSelection && _logTrimDeferred)
+            {
+                _logTrimDeferred = false;
                 TxtLogs.Text = string.Join(Environment.NewLine, _logBuffer);
                 TxtLogs.ScrollToEnd();
             }
-            else
+            else if (changed)
             {
                 TxtLogs.AppendText(sb.ToString());
                 if (!hasSelection)
@@ -380,14 +444,64 @@ namespace V2SubAuto.Views
             Hide();
         }
 
-        private void BtnCopySubUrl_Click(object sender, RoutedEventArgs e)
+        private void BtnCopyShareUrl_Click(object sender, RoutedEventArgs e)
         {
+            if (!_shareService.IsConfigured || !_shareService.IsRunning || string.IsNullOrEmpty(_shareService.ShareUrl)) return;
             try
             {
-                Clipboard.SetText(_localServer.SubscriptionUrl);
-                AppendLog($"[{DateTime.Now:HH:mm:ss}] Copied local subscription URL: {_localServer.SubscriptionUrl}");
+                Clipboard.SetText(_shareService.ShareUrl);
+                AppendLog($"[{DateTime.Now:HH:mm:ss}] Copied Share URL: {_shareService.ShareUrl}");
             }
             catch { }
+        }
+
+        private void BtnConfigureShareUrl_Click(object sender, RoutedEventArgs e)
+        {
+            var dialog = new ShareUrlConfigDialog(
+                _settings.V2RayNConfigFolder,
+                _settings.V2RayNSubscriptionGroup,
+                _settings.ShareServerPort,
+                _settings.LocalServerPort)
+            {
+                Owner = this
+            };
+
+            if (dialog.ShowDialog() != true)
+                return;
+
+            int oldSharePort = _settings.ShareServerPort;
+            bool wasShareRunning = _shareService.IsRunning;
+
+            _settings.V2RayNConfigFolder = dialog.SelectedFolderPath;
+            _settings.V2RayNSubscriptionGroup = dialog.SelectedGroupName;
+            _settings.ShareServerPort = dialog.SelectedSharePort;
+
+            bool started = _shareService.ApplyConfiguration(
+                _settings.V2RayNConfigFolder,
+                _settings.V2RayNSubscriptionGroup,
+                _settings.ShareServerPort);
+
+            if (!started)
+            {
+                LogWarning($"Could not bind Share URL server to port {_settings.ShareServerPort}.");
+                if (wasShareRunning && oldSharePort != _settings.ShareServerPort)
+                {
+                    _settings.ShareServerPort = oldSharePort;
+                    _shareService.ApplyConfiguration(
+                        _settings.V2RayNConfigFolder,
+                        _settings.V2RayNSubscriptionGroup,
+                        oldSharePort);
+                }
+
+                MessageBox.Show(
+                    $"Share URL server could not bind to port {dialog.SelectedSharePort}. Reverted to previous working port if available.",
+                    "V2SubAuto",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+
+            _settingsService.Save(_settings);
+            UpdateSubscriptionUrlDisplay();
         }
 
         private void BtnCopyLanUrl_Click(object sender, RoutedEventArgs e)
@@ -539,10 +653,25 @@ namespace V2SubAuto.Views
             SaveSubscriptionsToSettings();
         }
 
+        private void ScheduleSaveSubscriptions(bool logChange)
+        {
+            if (logChange) _subSaveLogPending = true;
+            if (_subSavePending) return;
+            _subSavePending = true;
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+            {
+                bool shouldLog = _subSaveLogPending;
+                _subSavePending = false;
+                _subSaveLogPending = false;
+                SaveSubscriptionsToSettings(shouldLog);
+            });
+        }
+
         private void SubEnabledCheckBox_Click(object sender, RoutedEventArgs e)
         {
             // Defer so the TwoWay CheckBox binding updates the item before saving
-            Dispatcher.BeginInvoke(DispatcherPriority.Background, () => SaveSubscriptionsToSettings());
+            ScheduleSaveSubscriptions(logChange: true);
         }
 
         private void SubsGrid_CellEditEnding(object? sender, DataGridCellEditEndingEventArgs e)
@@ -550,8 +679,8 @@ namespace V2SubAuto.Views
             if (_isCommittingSubEdit || e.EditAction != DataGridEditAction.Commit)
                 return;
 
-            // Persist the edit after WPF completes cell commit; do not call CommitEdit here
-            Dispatcher.BeginInvoke(DispatcherPriority.Background, () => SaveSubscriptionsToSettings(logChange: false));
+            // Coalesce cell/row commits into a single disk write after WPF completes commit
+            ScheduleSaveSubscriptions(logChange: false);
         }
 
         private void SubsGrid_RowEditEnding(object? sender, DataGridRowEditEndingEventArgs e)
@@ -559,8 +688,7 @@ namespace V2SubAuto.Views
             if (_isCommittingSubEdit || e.EditAction != DataGridEditAction.Commit)
                 return;
 
-            // Persist the edit after WPF completes row commit; do not re-enter CommitEdit here
-            Dispatcher.BeginInvoke(DispatcherPriority.Background, () => SaveSubscriptionsToSettings());
+            ScheduleSaveSubscriptions(logChange: true);
         }
 
         private void SubsGrid_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
@@ -610,6 +738,8 @@ namespace V2SubAuto.Views
 
                 if (!int.TryParse(TxtLocalPort.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var port) || port < 1024 || port > 65535)
                     errors.Add("Local HTTP Port must be between 1024 and 65535.");
+                else if (port == _settings.ShareServerPort)
+                    errors.Add($"Local HTTP Port cannot be the same as the Share URL port ({_settings.ShareServerPort}).");
 
                 if (!int.TryParse(TxtMaxOutput.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var maxOut) || maxOut < 0)
                     errors.Add("Max Output Configs must be a whole number >= 0.");
@@ -798,6 +928,7 @@ namespace V2SubAuto.Views
                 }
 
                 using var updateLock = await _orchestrator.TryPauseForCoreUpdateAsync(TimeSpan.FromSeconds(10));
+                if (_allowClose) return;
                 if (updateLock == null)
                 {
                     LogWarning("Timed out waiting for active pipeline run to stop before updating core binaries.");
@@ -864,6 +995,7 @@ namespace V2SubAuto.Views
         {
             while (_pendingLogs.TryDequeue(out _)) { }
             _logBuffer.Clear();
+            _logTrimDeferred = false;
             TxtLogs.Clear();
         }
 

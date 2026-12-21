@@ -1,6 +1,6 @@
 # V2SubAuto
 
-Lightweight, zero-dependency Windows 11 (.NET 8 WPF) system-tray app that automates the exact [v2rayN](https://github.com/2dust/v2rayN) subscription, deduplication, Tcping, Real Delay, Mixed Speedtest, and filtering pipeline, then serves the surviving fast configs on a local & LAN HTTP subscription URL.
+Lightweight Windows 11 (.NET 8 WPF) system-tray app that automates the exact [v2rayN](https://github.com/2dust/v2rayN) subscription, deduplication, Tcping, Real Delay, Mixed Speedtest, and filtering pipeline, then serves the surviving fast configs on a LAN HTTP subscription URL — plus a separate LAN-accessible **Share URL** that automatically shares and refreshes all configs from a selected v2rayN subscription group.
 
 ## Automated Pipeline (Exact v2rayN Parity)
 
@@ -10,7 +10,9 @@ Lightweight, zero-dependency Windows 11 (.NET 8 WPF) system-tray app that automa
 4. **Test Tcping + Remove Invalids**: Batched parallel TCP socket connects with 4-second timeout (matching [`RunTcpingAsync` / `GetTcpingTime`](https://github.com/2dust/v2rayN/blob/master/v2rayN/ServiceLib/Services/SpeedtestService.cs)), automatically bypassing UDP-only protocols (`Hysteria2`, `TUIC`, `WireGuard`) and removing all TCP configs where `Delay == -1`.
 5. **Test Real Delay + Remove Invalids**: Splits configs by core (`xray.exe` vs `sing-box.exe`), generates multi-inbound batch configs with automatic bad-node ejection and batch-size halving on failure, and runs 2× HTTP GET against `RealPingTestUrl` (default `https://www.google.com/generate_204`). Optional **Allow insecure TLS & unencrypted VLESS/Trojan connections** setting routes unencrypted/insecure nodes through `sing-box` (or a local loopback relay for Xray-only transports) so they can be tested without triggering Xray-core v26+ startup errors.
 6. **Test Latency & Download Speed + Filter**: Runs concurrent batched speedtests (`MixedConcurrencyCount`) across both `xray.exe` and `sing-box.exe`, reusing valid Real Delay measurements from Step 5 when enabled (or measuring Real Delay inline when Step 5 is skipped), measuring peak download speed in **MB/s** (`maxSpeed / 1_000_000`, matching [`DownloadDataAsync4Speed`](https://github.com/2dust/v2rayN/blob/master/v2rayN/ServiceLib/Helper/DownloaderHelper.cs)), then dropping invalids and configs below your minimum MB/s threshold.
-7. **Local & LAN Subscription Server**: Serves surviving configs over `TcpListener` (no administrator privileges required) at `http://127.0.0.1:18080/sub` and `http://<LAN-IP>:18080/sub` (Base64 for v2rayN and mobile/LAN clients), `/raw` (plain text), and `/status` (JSON), and caches the last good list on disk for instant availability after reboot.
+7. **Two Separate Subscription Share Features**:
+   - **LAN URL** (`http://<LAN-IP>:18080/sub`, `/raw`, `/status`): Hosts only the configs tested and filtered by V2SubAuto's own pipeline, cached on disk for instant availability after reboot.
+   - **Share URL** (`http://<LAN-IP>:18081/sub`, `/raw`, `/status`): Click **Configure...** next to **Share URL** to choose your v2rayN config folder (containing `guiNDB.db` and `guiNConfig.json`) and subscription group name. All configs in that group are shared automatically over LAN and refreshed whenever v2rayN's database or config changes.
 
 ## Building with GitHub Actions
 
@@ -33,6 +35,6 @@ Launch `publish/V2SubAuto/V2SubAuto.exe`, open **Settings**, and click **Downloa
 
 ## Adding to v2rayN or LAN Devices
 
-1. In v2rayN (on this PC), add a subscription with `http://127.0.0.1:18080/sub`.
-2. On phones, tablets, or other PCs on your Wi-Fi/LAN, copy the **LAN URL** (`http://<your-LAN-IP>:18080/sub`) from the header bar or system tray menu (allow V2SubAuto through Windows Firewall on Private networks if prompted).
-3. Click **Update subscription (without proxy)** whenever you want to pull the latest filtered configs.
+1. **V2SubAuto-tested configs (LAN URL)**: Copy the **LAN URL** (`http://<your-LAN-IP>:18080/sub`) from the header bar or system tray menu (or use `http://127.0.0.1:18080/sub` locally on the same PC).
+2. **v2rayN subscription group auto-share (Share URL)**: Click **Configure...** next to **Share URL**, select the folder containing `guiNDB.db` and `guiNConfig.json`, pick or type the v2rayN subscription group name, and copy the **Share URL** (`http://<your-LAN-IP>:18081/sub`) to any device on your LAN (allow V2SubAuto through Windows Firewall on Private networks if prompted).
+3. Click **Update subscription (without proxy)** whenever you want to pull the latest configs.

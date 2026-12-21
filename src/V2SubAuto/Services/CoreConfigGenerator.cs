@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -526,8 +527,13 @@ namespace V2SubAuto.Services
             leasedPorts = new List<int>();
             portAllocationFailed = false;
 
-            var ports = PortAllocator.AllocatePorts(nodes.Count);
-            if (ports.Count < nodes.Count)
+            int relayCount = allowInsecureAndUnencrypted
+                ? nodes.Count(IsUnencryptedVlessOrTrojan)
+                : 0;
+            int totalPortsNeeded = nodes.Count + relayCount;
+
+            var ports = PortAllocator.AllocatePorts(totalPortsNeeded);
+            if (ports.Count < totalPortsNeeded)
             {
                 portAllocationFailed = true;
                 return null;
@@ -537,6 +543,7 @@ namespace V2SubAuto.Services
             var outbounds = new JsonArray();
             var rules = new JsonArray();
             var unusedPorts = new List<int>();
+            int nextRelayPortIndex = nodes.Count;
 
             for (int i = 0; i < nodes.Count; i++)
             {
@@ -558,19 +565,7 @@ namespace V2SubAuto.Services
 
                 if (needsLoopbackRelay)
                 {
-                    var relayAlloc = PortAllocator.AllocatePorts(1);
-                    if (relayAlloc.Count == 0)
-                    {
-                        // Release all ports for this batch so caller retries intact in smaller chunks
-                        PortAllocator.ReleasePorts(ports);
-                        PortAllocator.ReleasePorts(leasedPorts);
-                        PortAllocator.ReleasePorts(unusedPorts);
-                        testableNodes.Clear();
-                        leasedPorts.Clear();
-                        portAllocationFailed = true;
-                        return null;
-                    }
-                    relayPort = relayAlloc[0];
+                    relayPort = ports[nextRelayPortIndex++];
                     overrideAddr = "127.0.0.1";
                     overridePort = relayPort;
                 }
@@ -633,6 +628,11 @@ namespace V2SubAuto.Services
                         ["outboundTag"] = "direct"
                     });
                 }
+            }
+
+            for (int r = nextRelayPortIndex; r < ports.Count; r++)
+            {
+                unusedPorts.Add(ports[r]);
             }
 
             if (unusedPorts.Count > 0)
@@ -1011,9 +1011,10 @@ namespace V2SubAuto.Services
             else if (string.Equals(n.StreamSecurity, "tls", StringComparison.OrdinalIgnoreCase))
             {
                 stream["security"] = "tls";
+                var fallbackHost = FirstHost(n.Host);
                 var tls = new JsonObject
                 {
-                    ["serverName"] = !string.IsNullOrEmpty(n.Sni) ? n.Sni : (!string.IsNullOrEmpty(n.Host) ? n.Host : n.Address)
+                    ["serverName"] = !string.IsNullOrEmpty(n.Sni) ? n.Sni : (!string.IsNullOrEmpty(fallbackHost) ? fallbackHost : n.Address)
                 };
                 // Note: Xray-core v26.2.6+ removed tlsSettings.allowInsecure and fails to start if present.
                 // Insecure TLS nodes are routed to sing-box when AllowInsecureAndUnencrypted is enabled.
@@ -1046,7 +1047,7 @@ namespace V2SubAuto.Services
                     };
                     if (!string.IsNullOrEmpty(n.Host))
                     {
-                        ws["headers"] = new JsonObject { ["Host"] = n.Host };
+                        ws["host"] = n.Host;
                     }
                     stream["wsSettings"] = ws;
                     break;
@@ -1269,7 +1270,7 @@ namespace V2SubAuto.Services
             {
                 var ipPart = candidate[..slashIdx].Trim();
                 var prefixPart = candidate[(slashIdx + 1)..].Trim();
-                if (!IPAddress.TryParse(ipPart, out var ip) || !int.TryParse(prefixPart, out var prefix))
+                if (!IPAddress.TryParse(ipPart, out var ip) || !int.TryParse(prefixPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out var prefix))
                     return false;
 
                 int maxPrefix = ip.AddressFamily == AddressFamily.InterNetworkV6 ? 128 : 32;
@@ -1521,7 +1522,7 @@ namespace V2SubAuto.Services
             if (trimmed.Contains(','))
             {
                 var nums = trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .Select(s => int.TryParse(s, out var v) && v is >= 0 and <= 255 ? (int?)v : null)
+                    .Select(s => int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) && v is >= 0 and <= 255 ? (int?)v : null)
                     .Where(v => v.HasValue)
                     .Select(v => v!.Value)
                     .ToArray();
@@ -1543,12 +1544,20 @@ namespace V2SubAuto.Services
             return null;
         }
 
+        private static string FirstHost(string? host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return string.Empty;
+            int comma = host.IndexOf(',');
+            return (comma >= 0 ? host[..comma] : host).Trim();
+        }
+
         private static JsonObject BuildSingboxTls(ProxyNode n, bool allowInsecureAndUnencrypted, bool forceEnabled)
         {
             bool insecure = allowInsecureAndUnencrypted && n.AllowInsecure;
+            var fallbackHost = FirstHost(n.Host);
             var serverName = !string.IsNullOrEmpty(n.Sni)
                 ? n.Sni
-                : (!string.IsNullOrEmpty(n.Host) ? n.Host : n.Address);
+                : (!string.IsNullOrEmpty(fallbackHost) ? fallbackHost : n.Address);
 
             var tls = new JsonObject
             {

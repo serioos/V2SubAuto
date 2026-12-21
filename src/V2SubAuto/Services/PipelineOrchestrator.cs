@@ -72,7 +72,9 @@ namespace V2SubAuto.Services
                 FinalSurvivingCount = Math.Max(0, servingCount),
                 LastCompletedUtc = lastCompletedUtc,
                 DetailMessage = servingCount > 0
-                    ? $"Serving {servingCount} cached configs at {_server.SubscriptionUrl}"
+                    ? (_server.IsRunning
+                        ? $"Serving {servingCount} cached configs at {_server.SubscriptionUrl}"
+                        : $"Loaded {servingCount} cached configs (local server not running)")
                     : prev.DetailMessage
             });
 
@@ -305,6 +307,16 @@ namespace V2SubAuto.Services
                     Log($"Pre-filter removed {preFilterCount - current.Count} config(s){extra}.");
                 }
 
+                if (s.AllowInsecureAndUnencrypted)
+                {
+                    int xrayOnlyInsecureTls = current.Count(n =>
+                        CoreConfigGenerator.IsInsecureTlsNode(n) && !CoreConfigGenerator.CanRunInSingbox(n));
+                    if (xrayOnlyInsecureTls > 0)
+                    {
+                        Log($"Note: {xrayOnlyInsecureTls} insecure-TLS config(s) use Xray-only transports (e.g. xhttp/kcp/tcp-http); Xray v26+ enforces strict TLS verification.");
+                    }
+                }
+
                 if (current.Count == 0)
                 {
                     Log("0 structurally valid configs remained. Keeping previous subscription payload.");
@@ -395,7 +407,7 @@ namespace V2SubAuto.Services
                     double maxSpeed = current.Count > 0 ? current.Max(n => n.DownloadSpeedMBps) : 0;
 
                     surviving = current
-                        .Where(n => n.RealDelayMs > 0 && (s.MinDownloadSpeedMBps <= 0 || n.DownloadSpeedMBps >= s.MinDownloadSpeedMBps))
+                        .Where(n => n.SpeedTested && n.RealDelayMs > 0 && (s.MinDownloadSpeedMBps <= 0 || n.DownloadSpeedMBps >= s.MinDownloadSpeedMBps))
                         .ToList();
 
                     Log($"Speedtest complete: {validDelayCount}/{current.Count} passed delay, {measuredSpeedCount} measured >0 MB/s (max {maxSpeed:0.0} MB/s), {surviving.Count} met >= {s.MinDownloadSpeedMBps:0.##} MB/s.");
@@ -427,14 +439,17 @@ namespace V2SubAuto.Services
                 }
 
                 // 7. Publish to Local & LAN Subscription Server
-                var lanSuffix = !string.IsNullOrEmpty(_server.LanSubscriptionUrl)
+                var lanSuffix = _server.IsRunning && !string.IsNullOrEmpty(_server.LanSubscriptionUrl)
                     ? $" (LAN: {_server.LanSubscriptionUrl})"
                     : string.Empty;
-                UpdateStage("7/7 Serving Subscription", $"Publishing {surviving.Count} configs to {_server.SubscriptionUrl}{lanSuffix}...", 99);
+                var endpointText = _server.IsRunning
+                    ? $"{_server.SubscriptionUrl}{lanSuffix}"
+                    : "local server (not running)";
+                UpdateStage("7/7 Serving Subscription", $"Publishing {surviving.Count} configs to {endpointText}...", 99);
                 PublishResults(surviving, s);
 
-                Log($"Pipeline finished! Serving {surviving.Count} configs at {_server.SubscriptionUrl}{lanSuffix}");
-                CompleteRun("Completed", $"Serving {surviving.Count} fast configs at {_server.SubscriptionUrl}{lanSuffix}", updateLastCompleted: true);
+                Log($"Pipeline finished! Serving {surviving.Count} configs at {endpointText}");
+                CompleteRun("Completed", $"Serving {surviving.Count} fast configs at {endpointText}", updateLastCompleted: true);
             }
             catch (OperationCanceledException)
             {

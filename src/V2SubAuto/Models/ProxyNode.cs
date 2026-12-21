@@ -83,10 +83,13 @@ namespace V2SubAuto.Models
         public int TcpingMs { get; set; } = -1;
         public int RealDelayMs { get; set; } = -1;
         public double DownloadSpeedMBps { get; set; } = 0.0;
+        public bool SpeedTested { get; set; }
 
         // Display helpers for WPF DataGrid
         public string ProtocolLabel => Protocol.ToString().ToUpperInvariant();
-        public string EndpointDisplay => $"{Address}:{Port}";
+        public string EndpointDisplay => Address.Contains(':') && !Address.StartsWith('[')
+            ? $"[{Address}]:{Port}"
+            : $"{Address}:{Port}";
         public string TcpingDisplay => TcpingMs > 0 ? $"{TcpingMs} ms" : "-";
         public string RealDelayDisplay => RealDelayMs > 0 ? $"{RealDelayMs} ms" : "-";
         public string SpeedDisplay => DownloadSpeedMBps > 0

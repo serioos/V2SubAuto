@@ -126,12 +126,17 @@ namespace V2SubAuto.Models
         public int SpeedTestTimeoutSeconds { get; set; } = 8;
         public double MinDownloadSpeedMBps { get; set; } = 1.0;
 
-        // Local Subscription Server
+        // Local Subscription Server (LAN URL — hosts V2SubAuto-tested configs)
         public int LocalServerPort { get; set; } = 18080;
         public bool AllowLanAccess { get; set; } = true;
         public bool AppendMetricsToRemarks { get; set; } = true;
         public SortOrderMode OutputSortMode { get; set; } = SortOrderMode.SpeedDescending;
         public int MaxOutputConfigs { get; set; } = 0; // 0 = unlimited
+
+        // Share URL Server (hosts all configs from a selected V2RayN subscription group over LAN)
+        public int ShareServerPort { get; set; } = 18081;
+        public string V2RayNConfigFolder { get; set; } = string.Empty;
+        public string V2RayNSubscriptionGroup { get; set; } = string.Empty;
 
         // Core Paths (relative to app directory or absolute)
         public string XrayExecutablePath { get; set; } = @"bin\xray\xray.exe";
@@ -167,6 +172,9 @@ namespace V2SubAuto.Models
             AppendMetricsToRemarks = AppendMetricsToRemarks,
             OutputSortMode = OutputSortMode,
             MaxOutputConfigs = MaxOutputConfigs,
+            ShareServerPort = ShareServerPort,
+            V2RayNConfigFolder = V2RayNConfigFolder,
+            V2RayNSubscriptionGroup = V2RayNSubscriptionGroup,
             XrayExecutablePath = XrayExecutablePath,
             SingboxExecutablePath = SingboxExecutablePath
         };

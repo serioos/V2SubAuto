@@ -136,19 +136,24 @@ namespace V2SubAuto.Services
                     }
                 }
 
-                // Prefer IPv4 first; fall back to IPv6 only if no IPv4 exists or IPv4 fails
-                var ipv4 = candidates.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
-                var ipv6 = candidates.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetworkV6);
-
-                if (ipv4 != null)
+                // Prefer IPv4 first (trying up to 3 resolved records for CDN resilience); fall back to IPv6
+                int ipv4Tried = 0;
+                foreach (var addr in candidates)
                 {
-                    var ms = await TryTcpConnectAsync(ipv4, port, token).ConfigureAwait(false);
+                    if (addr.AddressFamily != AddressFamily.InterNetwork) continue;
+                    if (token.IsCancellationRequested || ipv4Tried >= 3) break;
+                    ipv4Tried++;
+                    var ms = await TryTcpConnectAsync(addr, port, token).ConfigureAwait(false);
                     if (ms > 0) return ms;
                 }
 
-                if (ipv6 != null && !token.IsCancellationRequested)
+                int ipv6Tried = 0;
+                foreach (var addr in candidates)
                 {
-                    var ms = await TryTcpConnectAsync(ipv6, port, token).ConfigureAwait(false);
+                    if (addr.AddressFamily != AddressFamily.InterNetworkV6) continue;
+                    if (token.IsCancellationRequested || ipv6Tried >= 2) break;
+                    ipv6Tried++;
+                    var ms = await TryTcpConnectAsync(addr, port, token).ConfigureAwait(false);
                     if (ms > 0) return ms;
                 }
 
@@ -428,6 +433,11 @@ namespace V2SubAuto.Services
                 .ThenBy(n => n.TcpingMs > 0 ? n.TcpingMs : int.MaxValue)
                 .ToList();
 
+            foreach (var n in ordered)
+            {
+                n.SpeedTested = false;
+            }
+
             int completed = 0;
             int fastFound = 0;
             int loggedError = 0;
@@ -438,13 +448,6 @@ namespace V2SubAuto.Services
             }
 
             int concurrency = Math.Max(1, settings.MixedConcurrencyCount);
-            bool allowEarlyStop = settings.EnableRealDelayTest
-                && settings.MaxOutputConfigs > 0
-                && settings.OutputSortMode == SortOrderMode.DelayAscending;
-            int earlyStopTarget = settings.MaxOutputConfigs + concurrency;
-            using var earlyStopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var activeCt = earlyStopCts.Token;
-
             var xrayPath = _settingsService.ResolvePath(settings.XrayExecutablePath);
             var singboxPath = _settingsService.ResolvePath(settings.SingboxExecutablePath);
             var pingTimeout = TimeSpan.FromSeconds(Math.Max(2, settings.RealPingTimeoutSeconds));
@@ -453,6 +456,17 @@ namespace V2SubAuto.Services
 
             var xrayNodes = ordered.Where(n => CoreConfigGenerator.ResolveCoreEngine(n, allowInsecure) == CoreEngineType.Xray).ToList();
             var singboxNodes = ordered.Where(n => CoreConfigGenerator.ResolveCoreEngine(n, allowInsecure) == CoreEngineType.SingBox).ToList();
+
+            // Only early-stop when a single engine is active and a positive speed threshold is set
+            // so DelayAscending never cancels lower-latency nodes running in the other engine.
+            bool allowEarlyStop = settings.EnableRealDelayTest
+                && settings.MaxOutputConfigs > 0
+                && settings.OutputSortMode == SortOrderMode.DelayAscending
+                && settings.MinDownloadSpeedMBps > 0
+                && (xrayNodes.Count == 0 || singboxNodes.Count == 0);
+            int earlyStopTarget = settings.MaxOutputConfigs + concurrency;
+            using var earlyStopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var activeCt = earlyStopCts.Token;
 
             using var sharedConcurrencyGate = new SemaphoreSlim(concurrency, concurrency);
             var mirrorFailures = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -564,14 +578,15 @@ namespace V2SubAuto.Services
                                         node.DownloadSpeedMBps = 0;
                                     }
 
+                                    node.SpeedTested = true;
                                     var done = Interlocked.Increment(ref completed);
                                     onNodeTested(done, ordered.Count, node);
 
                                     if (allowEarlyStop &&
                                         node.RealDelayMs > 0 &&
-                                        (settings.MinDownloadSpeedMBps <= 0 || node.DownloadSpeedMBps >= settings.MinDownloadSpeedMBps))
+                                        node.DownloadSpeedMBps >= settings.MinDownloadSpeedMBps)
                                     {
-                                        if (Interlocked.Increment(ref fastFound) >= earlyStopTarget)
+                                        if (Interlocked.Increment(ref fastFound) == earlyStopTarget)
                                         {
                                             log($"Early stop: reached {earlyStopTarget} qualifying fast configs (target {settings.MaxOutputConfigs}).");
                                             try { earlyStopCts.Cancel(); } catch { }
@@ -1056,7 +1071,8 @@ namespace V2SubAuto.Services
                 }
             }
 
-            return (connected, Math.Round(maxBytesPerSecond / 1_000_000.0, 2), error);
+            bool effectiveConnected = connected && (totalBytes > 0 || error == null);
+            return (effectiveConnected, Math.Round(maxBytesPerSecond / 1_000_000.0, 2), error);
         }
 
         private static SocketsHttpHandler CreateProxyHandler(int localPort, TimeSpan connectTimeout)

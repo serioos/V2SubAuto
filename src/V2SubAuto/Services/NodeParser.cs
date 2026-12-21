@@ -123,7 +123,7 @@ namespace V2SubAuto.Services
                 VmessSecurity = GetJsonString(root, "scy", GetJsonString(root, "security", "auto")),
                 Network = net,
                 StreamSecurity = isTls ? "tls" : string.Empty,
-                Sni = isTls ? (!string.IsNullOrWhiteSpace(sni) ? sni : host) : string.Empty,
+                Sni = isTls ? (!string.IsNullOrWhiteSpace(sni) ? sni : FirstHost(host)) : string.Empty,
                 Alpn = GetJsonString(root, "alpn"),
                 Fingerprint = GetJsonString(root, "fp"),
                 AllowInsecure = GetJsonBool(root, "insecure") || GetJsonBool(root, "allowInsecure")
@@ -484,26 +484,44 @@ namespace V2SubAuto.Services
                 body = body[..qIdx];
             }
 
-            // Strip any path segment after the authority (e.g. host:port/...)
-            string authority = body;
-            var atIdx = authority.LastIndexOf('@');
-            int slashSearchStart = atIdx >= 0 ? atIdx + 1 : 0;
-            var slashIdx = authority.IndexOf('/', slashSearchStart);
-            if (slashIdx >= 0)
+            // Try splitting userinfo@host[:port][/path] from right to left so both unescaped '/' in userinfo
+            // (e.g., WireGuard Base64 keys) and '@' inside a path segment are handled cleanly.
+            int searchAt = body.Length - 1;
+            while (searchAt >= 0)
             {
-                authority = authority[..slashIdx];
+                int atIdx = body.LastIndexOf('@', searchAt);
+                if (atIdx < 0) break;
+
+                var candidateUserInfo = body[..atIdx];
+                var afterAt = body[(atIdx + 1)..];
+                int slashIdx = afterAt.IndexOf('/');
+                var candidateHostPort = slashIdx >= 0 ? afterAt[..slashIdx] : afterAt;
+
+                if (TryParseAuthorityHostPort(candidateHostPort, defaultPort, out host, out port))
+                {
+                    userInfo = candidateUserInfo;
+                    return true;
+                }
+
+                searchAt = atIdx - 1;
             }
 
-            string hostPortPart;
-            if (atIdx >= 0)
+            // No valid '@' split found — treat the segment before the first '/' as host[:port] without userinfo
+            int firstSlash = body.IndexOf('/');
+            var hostOnlyAuthority = firstSlash >= 0 ? body[..firstSlash] : body;
+            if (TryParseAuthorityHostPort(hostOnlyAuthority, defaultPort, out host, out port))
             {
-                userInfo = authority[..atIdx];
-                hostPortPart = authority[(atIdx + 1)..];
+                userInfo = string.Empty;
+                return true;
             }
-            else
-            {
-                hostPortPart = authority;
-            }
+
+            return false;
+        }
+
+        private static bool TryParseAuthorityHostPort(string hostPortPart, int defaultPort, out string host, out int port)
+        {
+            host = string.Empty;
+            port = 0;
 
             if (TrySplitHostPort(hostPortPart, out host, out port))
                 return !string.IsNullOrWhiteSpace(host) && port > 0 && port <= 65535;
@@ -540,6 +558,8 @@ namespace V2SubAuto.Services
             string tag;
             if (node.RealDelayMs > 0 && node.DownloadSpeedMBps > 0)
                 tag = string.Create(CultureInfo.InvariantCulture, $"[{node.RealDelayMs}ms | {node.DownloadSpeedMBps:0.0}MB/s]");
+            else if (node.DownloadSpeedMBps > 0)
+                tag = string.Create(CultureInfo.InvariantCulture, $"[{node.DownloadSpeedMBps:0.0}MB/s]");
             else if (node.RealDelayMs > 0)
                 tag = string.Create(CultureInfo.InvariantCulture, $"[{node.RealDelayMs}ms]");
             else if (node.TcpingMs > 0)
@@ -705,6 +725,13 @@ namespace V2SubAuto.Services
             return SafeUnescape(f);
         }
 
+        private static string FirstHost(string? host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return string.Empty;
+            int comma = host.IndexOf(',');
+            return (comma >= 0 ? host[..comma] : host).Trim();
+        }
+
         private static string UnwrapIpv6(string host)
             => host.Length >= 2 && host[0] == '[' && host[^1] == ']' ? host[1..^1] : host;
 
@@ -719,13 +746,14 @@ namespace V2SubAuto.Services
                 if (closeIdx < 0 || closeIdx + 2 > hostPort.Length || hostPort[closeIdx + 1] != ':')
                     return false;
                 host = hostPort[1..closeIdx];
-                return int.TryParse(hostPort[(closeIdx + 2)..], out port);
+                return int.TryParse(hostPort[(closeIdx + 2)..], NumberStyles.None, CultureInfo.InvariantCulture, out port);
             }
 
             var colon = hostPort.LastIndexOf(':');
-            if (colon <= 0) return false;
+            // Reject unbracketed IPv6 literals (multiple colons) so they are not misparsed as host:port
+            if (colon <= 0 || hostPort.IndexOf(':') != colon) return false;
             host = hostPort[..colon];
-            return int.TryParse(hostPort[(colon + 1)..], out port);
+            return int.TryParse(hostPort[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out port);
         }
 
         private static bool IsTrue(string value)
@@ -748,7 +776,7 @@ namespace V2SubAuto.Services
         {
             if (!el.TryGetProperty(prop, out var v)) return fallback;
             if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n)) return n;
-            if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), out var parsed)) return parsed;
+            if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)) return parsed;
             return fallback;
         }
 

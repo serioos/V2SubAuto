@@ -33,6 +33,7 @@ namespace V2SubAuto
         private CoreProcessRunner _coreRunner = null!;
         private SpeedtestEngine _speedtestEngine = null!;
         private LocalSubscriptionServer _localServer = null!;
+        private V2RayNShareService _shareService = null!;
         private PipelineOrchestrator _orchestrator = null!;
         private MainWindow _mainWindow = null!;
 
@@ -108,7 +109,22 @@ namespace V2SubAuto
                 _localServer.UpdatePayload(cachedRaw, cachedB64, cachedCount, cachedTimestamp.Value);
             }
 
+            var startupLogs = new List<string>();
+            Action<string> captureLocalLog = msg => startupLogs.Add($"[{DateTime.Now:HH:mm:ss}] {msg}");
+            Action<string> captureShareLog = msg => startupLogs.Add(msg);
+            _localServer.OnLog += captureLocalLog;
+
             bool serverStarted = _localServer.Start(_settings.LocalServerPort, _settings.AllowLanAccess);
+
+            _shareService = new V2RayNShareService();
+            _shareService.OnLog += captureShareLog;
+            bool shareServerStarted = _shareService.ApplyConfiguration(
+                _settings.V2RayNConfigFolder,
+                _settings.V2RayNSubscriptionGroup,
+                _settings.ShareServerPort);
+
+            _localServer.OnLog -= captureLocalLog;
+            _shareService.OnLog -= captureShareLog;
 
             _orchestrator = new PipelineOrchestrator(
                 _settings,
@@ -126,8 +142,14 @@ namespace V2SubAuto
                 _settings,
                 _settingsService,
                 _localServer,
+                _shareService,
                 _orchestrator,
                 RequestExit);
+
+            foreach (var entry in startupLogs)
+            {
+                _mainWindow.LogRaw(entry);
+            }
 
             SetupTrayIcon(cachedCount);
 
@@ -141,6 +163,12 @@ namespace V2SubAuto
                 var msg = $"Subscription server could not bind to port {_settings.LocalServerPort}. Change the port in Settings and save.";
                 _mainWindow.LogWarning(msg);
                 _trayIcon?.ShowBalloonTip(4000, "V2SubAuto — Port Bind Error", msg, System.Windows.Forms.ToolTipIcon.Warning);
+            }
+
+            if (!shareServerStarted)
+            {
+                var msg = $"Share URL server could not bind to port {_settings.ShareServerPort}. Click Configure... next to Share URL to choose another port.";
+                _mainWindow.LogWarning(msg);
             }
 
             _orchestrator.OnSnapshotChanged += snapshot =>
@@ -227,13 +255,23 @@ namespace V2SubAuto
             var stopItem = new System.Windows.Forms.ToolStripMenuItem("Stop Current Run");
             stopItem.Click += (_, _) => _orchestrator.CancelCurrentRun();
 
-            var copyUrlItem = new System.Windows.Forms.ToolStripMenuItem("Copy Local Subscription URL");
+            var copyUrlItem = new System.Windows.Forms.ToolStripMenuItem("Copy Share URL");
             copyUrlItem.Click += (_, _) => Dispatcher.BeginInvoke(() =>
             {
                 try
                 {
-                    Clipboard.SetText(_localServer.SubscriptionUrl);
-                    _trayIcon?.ShowBalloonTip(2000, "V2SubAuto", $"Copied {_localServer.SubscriptionUrl}", System.Windows.Forms.ToolTipIcon.Info);
+                    if (_shareService.IsConfigured && _shareService.IsRunning && !string.IsNullOrEmpty(_shareService.ShareUrl))
+                    {
+                        Clipboard.SetText(_shareService.ShareUrl);
+                        _trayIcon?.ShowBalloonTip(2000, "V2SubAuto", $"Copied {_shareService.ShareUrl}", System.Windows.Forms.ToolTipIcon.Info);
+                    }
+                    else
+                    {
+                        var tipMsg = !_shareService.IsConfigured
+                            ? "Share URL is not configured. Open Dashboard and click Configure..."
+                            : "Share URL server is not running.";
+                        _trayIcon?.ShowBalloonTip(2500, "V2SubAuto", tipMsg, System.Windows.Forms.ToolTipIcon.Warning);
+                    }
                 }
                 catch { }
             });
@@ -305,6 +343,7 @@ namespace V2SubAuto
             try { _orchestrator.CancelCurrentRun(); } catch { }
             try { _orchestrator.Dispose(); } catch { }
             try { _localServer.Dispose(); } catch { }
+            try { _shareService?.Dispose(); } catch { }
             try { _coreRunner.Dispose(); } catch { }
             try { _coreRunner.CleanupTempDirectory(); } catch { }
 
