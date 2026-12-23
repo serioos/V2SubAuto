@@ -285,7 +285,7 @@ namespace V2SubAuto.Views
             if (!s.IsRunning)
             {
                 _serveSoFarFeedbackSeq++;
-                BtnServeSoFar.Content = "⚡ Serve Passed So Far";
+                BtnServeSoFar.Content = "⚡ Serve";
             }
 
             var lastStr = s.LastCompletedUtc.HasValue
@@ -476,7 +476,7 @@ namespace V2SubAuto.Views
                 await Task.Delay(TimeSpan.FromSeconds(2), _exitCts.Token);
                 if (seq == _serveSoFarFeedbackSeq)
                 {
-                    BtnServeSoFar.Content = "⚡ Serve Passed So Far";
+                    BtnServeSoFar.Content = "⚡ Serve";
                 }
             }
             catch (OperationCanceledException)

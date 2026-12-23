@@ -47,8 +47,8 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button x:Name="BtnRunNow" Content="▶ Run Pipeline Now" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="BtnRunNow_Click"/>
-                    <Button x:Name="BtnServeSoFar" Content="⚡ Serve Passed So Far" Style="{StaticResource SuccessButton}" IsEnabled="False" Margin="0,0,8,0" Click="BtnServeSoFar_Click" ToolTip="Publish all configs that have passed so far to the local/LAN subscription server while the pipeline keeps running"/>
+                    <Button x:Name="BtnRunNow" Content="▶ Run" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="BtnRunNow_Click"/>
+                    <Button x:Name="BtnServeSoFar" Content="⚡ Serve" Style="{StaticResource SuccessButton}" IsEnabled="False" Margin="0,0,8,0" Click="BtnServeSoFar_Click" ToolTip="Publish all configs that have passed so far to the local/LAN subscription server while the pipeline keeps running"/>
                     <Button x:Name="BtnStopRun" Content="■ Stop" Style="{StaticResource DangerButton}" IsEnabled="False" Margin="0,0,8,0" Click="BtnStopRun_Click"/>
                     <Button Content="Hide to Tray" Style="{StaticResource SecondaryButton}" Click="BtnHideToTray_Click"/>
                 </StackPanel>
