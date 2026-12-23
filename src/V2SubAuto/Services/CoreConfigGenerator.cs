@@ -805,23 +805,10 @@ namespace V2SubAuto.Services
                         ["protocol"] = "vmess",
                         ["settings"] = new JsonObject
                         {
-                            ["vnext"] = new JsonArray
-                            {
-                                new JsonObject
-                                {
-                                    ["address"] = targetAddr,
-                                    ["port"] = targetPort,
-                                    ["users"] = new JsonArray
-                                    {
-                                        new JsonObject
-                                        {
-                                            ["id"] = n.Password,
-                                            ["alterId"] = Math.Clamp(n.VmessAlterId, 0, 65535),
-                                            ["security"] = sec
-                                        }
-                                    }
-                                }
-                            }
+                            ["address"] = targetAddr,
+                            ["port"] = targetPort,
+                            ["id"] = n.Password,
+                            ["security"] = sec
                         },
                         ["streamSettings"] = stream
                     };
@@ -852,30 +839,23 @@ namespace V2SubAuto.Services
                         flow = string.Empty;
                     }
 
+                    var vlessSettings = new JsonObject
+                    {
+                        ["address"] = targetAddr,
+                        ["port"] = targetPort,
+                        ["id"] = n.Password,
+                        ["encryption"] = encryption
+                    };
+                    if (!string.IsNullOrEmpty(flow))
+                    {
+                        vlessSettings["flow"] = flow;
+                    }
+
                     return new JsonObject
                     {
                         ["tag"] = tag,
                         ["protocol"] = "vless",
-                        ["settings"] = new JsonObject
-                        {
-                            ["vnext"] = new JsonArray
-                            {
-                                new JsonObject
-                                {
-                                    ["address"] = targetAddr,
-                                    ["port"] = targetPort,
-                                    ["users"] = new JsonArray
-                                    {
-                                        new JsonObject
-                                        {
-                                            ["id"] = n.Password,
-                                            ["encryption"] = encryption,
-                                            ["flow"] = flow
-                                        }
-                                    }
-                                }
-                            }
-                        },
+                        ["settings"] = vlessSettings,
                         ["streamSettings"] = stream
                     };
                 }
@@ -893,15 +873,9 @@ namespace V2SubAuto.Services
                         ["protocol"] = "trojan",
                         ["settings"] = new JsonObject
                         {
-                            ["servers"] = new JsonArray
-                            {
-                                new JsonObject
-                                {
-                                    ["address"] = targetAddr,
-                                    ["port"] = targetPort,
-                                    ["password"] = n.Password
-                                }
-                            }
+                            ["address"] = targetAddr,
+                            ["port"] = targetPort,
+                            ["password"] = n.Password
                         },
                         ["streamSettings"] = stream
                     };
@@ -923,16 +897,10 @@ namespace V2SubAuto.Services
                         ["protocol"] = "shadowsocks",
                         ["settings"] = new JsonObject
                         {
-                            ["servers"] = new JsonArray
-                            {
-                                new JsonObject
-                                {
-                                    ["address"] = targetAddr,
-                                    ["port"] = targetPort,
-                                    ["method"] = n.SsMethod.ToLowerInvariant(),
-                                    ["password"] = n.Password
-                                }
-                            }
+                            ["address"] = targetAddr,
+                            ["port"] = targetPort,
+                            ["method"] = n.SsMethod.ToLowerInvariant(),
+                            ["password"] = n.Password
                         }
                     };
                 }
@@ -947,31 +915,22 @@ namespace V2SubAuto.Services
 
         private static JsonObject BuildXraySocksOutbound(ProxyNode n, string tag)
         {
-            var server = new JsonObject
+            var settings = new JsonObject
             {
                 ["address"] = n.Address,
                 ["port"] = n.Port
             };
             if (!string.IsNullOrEmpty(n.Username))
             {
-                server["users"] = new JsonArray
-                {
-                    new JsonObject
-                    {
-                        ["user"] = n.Username,
-                        ["pass"] = n.Password
-                    }
-                };
+                settings["user"] = n.Username;
+                settings["pass"] = n.Password;
             }
 
             return new JsonObject
             {
                 ["tag"] = tag,
                 ["protocol"] = "socks",
-                ["settings"] = new JsonObject
-                {
-                    ["servers"] = new JsonArray { server }
-                }
+                ["settings"] = settings
             };
         }
 

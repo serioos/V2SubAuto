@@ -21,9 +21,22 @@ namespace V2SubAuto.Services
         private readonly LocalSubscriptionServer _server;
         private readonly CoreProcessRunner _runner;
 
+        private enum ActiveRunStage
+        {
+            None,
+            Fetching,
+            Deduplicating,
+            Tcping,
+            RealDelay,
+            SpeedTest,
+            Finalizing
+        }
+
         private readonly SemaphoreSlim _runLock = new(1, 1);
         private readonly object _snapshotLock = new();
         private readonly object _stateLock = new();
+        private readonly object _activeRunLock = new();
+        private readonly object _publishLock = new();
         private CancellationTokenSource? _currentRunCts;
         private CancellationTokenSource? _schedulerCts;
         private volatile bool _disposed;
@@ -31,6 +44,9 @@ namespace V2SubAuto.Services
         private AppSettings _settings;
         private PipelineSnapshot _snapshot = new();
         private IReadOnlyList<ProxyNode> _survivingNodes = Array.Empty<ProxyNode>();
+        private ActiveRunStage _activeStage = ActiveRunStage.None;
+        private IReadOnlyList<ProxyNode>? _activeRunNodes;
+        private AppSettings? _activeRunSettings;
 
         public event Action<PipelineSnapshot>? OnSnapshotChanged;
         public event Action<IReadOnlyList<ProxyNode>>? OnSurvivingNodesChanged;
@@ -253,6 +269,7 @@ namespace V2SubAuto.Services
 
             try
             {
+                SetActiveRunState(ActiveRunStage.Fetching, null, s);
                 UpdateSnapshot(prev => new PipelineSnapshot
                 {
                     IsRunning = true,
@@ -279,6 +296,7 @@ namespace V2SubAuto.Services
                 var current = fetched;
 
                 // 2. Remove Duplicates (Exact V2RayN CompareProfileItem)
+                SetActiveRunState(ActiveRunStage.Deduplicating, null, s);
                 if (s.EnableDeduplication)
                 {
                     UpdateStage("2/7 Removing Duplicates", $"Deduplicating {current.Count} configs...", 10);
@@ -327,6 +345,7 @@ namespace V2SubAuto.Services
                 // 3. Test Tcping + Remove Invalids (bypass UDP-only protocols: Hysteria2, TUIC, WireGuard)
                 if (s.EnableTcpingTest)
                 {
+                    SetActiveRunState(ActiveRunStage.Tcping, current, s);
                     var tcpCandidates = current.Where(n => !IsUdpOnly(n)).ToList();
                     int udpBypassed = current.Count - tcpCandidates.Count;
                     if (udpBypassed > 0)
@@ -362,6 +381,7 @@ namespace V2SubAuto.Services
                 // 4. Test Real Delay + Remove Invalids
                 if (s.EnableRealDelayTest)
                 {
+                    SetActiveRunState(ActiveRunStage.RealDelay, current, s);
                     UpdateStage("4/7 Testing Real Delay", $"Testing real delay on {current.Count} configs...", 42);
                     await _speedtest.RunRealPingAsync(current, s, (done, total) =>
                     {
@@ -391,6 +411,7 @@ namespace V2SubAuto.Services
                 List<ProxyNode> surviving;
                 if (s.EnableSpeedTest)
                 {
+                    SetActiveRunState(ActiveRunStage.SpeedTest, current, s);
                     UpdateStage("5/7 Testing Latency & Download Speed", $"Speedtesting {current.Count} configs (concurrency {s.MixedConcurrencyCount})...", 68);
                     await _speedtest.RunMixedSpeedtestAsync(current, s, (done, total, node) =>
                     {
@@ -401,6 +422,7 @@ namespace V2SubAuto.Services
                             pct);
                     }, Log, ct).ConfigureAwait(false);
 
+                    SetActiveRunState(ActiveRunStage.Finalizing, null, null);
                     UpdateStage("6/7 Filtering & Sorting", $"Filtering configs >= {s.MinDownloadSpeedMBps:0.##} MB/s...", 97);
                     int validDelayCount = current.Count(n => n.RealDelayMs > 0);
                     int measuredSpeedCount = current.Count(n => n.DownloadSpeedMBps > 0);
@@ -418,6 +440,7 @@ namespace V2SubAuto.Services
                 }
                 else
                 {
+                    SetActiveRunState(ActiveRunStage.Finalizing, null, null);
                     Log($"Skipped Latency & Download Speed step (disabled in Settings) — serving {current.Count} remaining configs.");
                     UpdateStage("6/7 Sorting", $"Sorting {current.Count} remaining configs...", 97);
                     surviving = current
@@ -463,6 +486,7 @@ namespace V2SubAuto.Services
             }
             finally
             {
+                SetActiveRunState(ActiveRunStage.None, null, null);
                 _runner.CleanupTempDirectory();
                 lock (_stateLock)
                 {
@@ -649,19 +673,156 @@ namespace V2SubAuto.Services
             return code == 408 || code == 429 || code >= 500;
         }
 
-        private void PublishResults(List<ProxyNode> surviving, AppSettings settings)
+        /// <summary>
+        /// Immediately publishes all configs that have passed the current active stage so far
+        /// to the local/LAN subscription server and dashboard while the pipeline continues running.
+        /// </summary>
+        public (int ServedCount, string Message) ServePassedSoFar()
         {
-            Volatile.Write(ref _survivingNodes, surviving);
-            UpdateSnapshot(prev => prev with { FinalSurvivingCount = surviving.Count });
+            ActiveRunStage stage;
+            IReadOnlyList<ProxyNode>? nodes;
+            AppSettings? settings;
 
+            lock (_activeRunLock)
+            {
+                stage = _activeStage;
+                nodes = _activeRunNodes;
+                settings = _activeRunSettings;
+            }
+
+            if (stage == ActiveRunStage.None || settings == null)
+            {
+                return (0, "No pipeline run is currently active.");
+            }
+
+            if (stage == ActiveRunStage.Finalizing)
+            {
+                return (0, "Pipeline is already finalizing and publishing results.");
+            }
+
+            if (nodes == null || nodes.Count == 0)
+            {
+                return (0, "Waiting for subscriptions to finish fetching/filtering.");
+            }
+
+            List<ProxyNode> passed;
+            string stageLabel;
+
+            switch (stage)
+            {
+                case ActiveRunStage.Tcping:
+                    passed = nodes
+                        .Where(n => n.TcpingMs > 0 || IsUdpOnly(n))
+                        .OrderBy(n => n.TcpingMs > 0 ? n.TcpingMs : int.MaxValue)
+                        .ToList();
+                    stageLabel = "Tcping";
+                    break;
+
+                case ActiveRunStage.RealDelay:
+                    passed = nodes
+                        .Where(n => n.RealDelayMs > 0)
+                        .OrderBy(n => n.RealDelayMs)
+                        .ThenBy(n => n.TcpingMs > 0 ? n.TcpingMs : int.MaxValue)
+                        .ToList();
+                    stageLabel = "Real Delay";
+                    break;
+
+                case ActiveRunStage.SpeedTest:
+                    passed = nodes
+                        .Where(n => n.SpeedTested && n.RealDelayMs > 0 && (settings.MinDownloadSpeedMBps <= 0 || n.DownloadSpeedMBps >= settings.MinDownloadSpeedMBps))
+                        .ToList();
+
+                    if (passed.Count > 0)
+                    {
+                        passed = settings.OutputSortMode == SortOrderMode.DelayAscending
+                            ? passed.OrderBy(n => n.RealDelayMs).ThenByDescending(n => n.DownloadSpeedMBps).ToList()
+                            : passed.OrderByDescending(n => n.DownloadSpeedMBps).ThenBy(n => n.RealDelayMs).ToList();
+                        stageLabel = "Speedtest";
+                    }
+                    else if (settings.EnableRealDelayTest)
+                    {
+                        passed = nodes
+                            .Where(n => n.RealDelayMs > 0)
+                            .OrderBy(n => n.RealDelayMs)
+                            .ThenBy(n => n.TcpingMs > 0 ? n.TcpingMs : int.MaxValue)
+                            .ToList();
+                        stageLabel = "Real Delay (no Speedtest passes yet)";
+                    }
+                    else
+                    {
+                        stageLabel = "Speedtest";
+                    }
+                    break;
+
+                default:
+                    return (0, "No tested configs are available to serve yet.");
+            }
+
+            if (passed.Count == 0)
+            {
+                var emptyMsg = $"No configs have passed {stageLabel} yet.";
+                Log(emptyMsg);
+                return (0, emptyMsg);
+            }
+
+            if (settings.MaxOutputConfigs > 0 && passed.Count > settings.MaxOutputConfigs)
+            {
+                passed = passed.Take(settings.MaxOutputConfigs).ToList();
+            }
+
+            if (!PublishResults(passed, settings, isPartial: true))
+            {
+                return (0, "Pipeline is already finalizing and publishing results.");
+            }
+
+            var lanSuffix = _server.IsRunning && !string.IsNullOrEmpty(_server.LanSubscriptionUrl)
+                ? $" (LAN: {_server.LanSubscriptionUrl})"
+                : string.Empty;
+            var endpointText = _server.IsRunning
+                ? $"{_server.SubscriptionUrl}{lanSuffix}"
+                : "local server (not running)";
+
+            var successMsg = $"Served {passed.Count} config(s) passed so far ({stageLabel}) at {endpointText} — pipeline continues running.";
+            Log(successMsg);
+            return (passed.Count, successMsg);
+        }
+
+        private void SetActiveRunState(ActiveRunStage stage, IReadOnlyList<ProxyNode>? nodes, AppSettings? settings)
+        {
+            lock (_activeRunLock)
+            {
+                _activeStage = stage;
+                _activeRunNodes = nodes;
+                _activeRunSettings = settings;
+            }
+        }
+
+        private bool PublishResults(List<ProxyNode> surviving, AppSettings settings, bool isPartial = false)
+        {
             var lines = surviving.Select(n => NodeParser.FormatExportUri(n, settings.AppendMetricsToRemarks));
             var rawPayload = string.Join("\n", lines);
             var base64Payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(rawPayload));
 
-            _server.UpdatePayload(rawPayload, base64Payload, surviving.Count, DateTime.UtcNow);
-            _settingsService.SaveLastSubscription(rawPayload, base64Payload);
+            lock (_publishLock)
+            {
+                if (isPartial)
+                {
+                    lock (_activeRunLock)
+                    {
+                        if (_activeStage is ActiveRunStage.Finalizing or ActiveRunStage.None)
+                            return false;
+                    }
+                }
 
-            OnSurvivingNodesChanged?.Invoke(surviving);
+                Volatile.Write(ref _survivingNodes, surviving);
+                UpdateSnapshot(prev => prev with { FinalSurvivingCount = surviving.Count });
+
+                _server.UpdatePayload(rawPayload, base64Payload, surviving.Count, DateTime.UtcNow);
+                _settingsService.SaveLastSubscription(rawPayload, base64Payload);
+
+                OnSurvivingNodesChanged?.Invoke(surviving);
+                return true;
+            }
         }
 
         private void UpdateStage(string stage, string detail, double percent)

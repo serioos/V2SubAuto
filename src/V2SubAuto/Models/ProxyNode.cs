@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 
 namespace V2SubAuto.Models
 {
@@ -78,12 +79,33 @@ namespace V2SubAuto.Models
         public string WgLocalAddress { get; set; } = "172.16.0.2/32";
         public int WgMtu { get; set; } = 1280;
 
-        // Runtime test state
+        // Runtime test state (thread-safe for concurrent mid-run reads)
+        private volatile int _tcpingMs = -1;
+        private volatile int _realDelayMs = -1;
+        private double _downloadSpeedMBps;
+        private volatile bool _speedTested;
+
         public int LocalTestPort { get; set; }
-        public int TcpingMs { get; set; } = -1;
-        public int RealDelayMs { get; set; } = -1;
-        public double DownloadSpeedMBps { get; set; } = 0.0;
-        public bool SpeedTested { get; set; }
+        public int TcpingMs
+        {
+            get => _tcpingMs;
+            set => _tcpingMs = value;
+        }
+        public int RealDelayMs
+        {
+            get => _realDelayMs;
+            set => _realDelayMs = value;
+        }
+        public double DownloadSpeedMBps
+        {
+            get => Volatile.Read(ref _downloadSpeedMBps);
+            set => Volatile.Write(ref _downloadSpeedMBps, value);
+        }
+        public bool SpeedTested
+        {
+            get => _speedTested;
+            set => _speedTested = value;
+        }
 
         // Display helpers for WPF DataGrid
         public string ProtocolLabel => Protocol.ToString().ToUpperInvariant();

@@ -49,6 +49,8 @@ namespace V2SubAuto.Views
         private bool _logTrimDeferred;
         private bool _subSavePending;
         private bool _subSaveLogPending;
+        private bool _isServingSoFar;
+        private int _serveSoFarFeedbackSeq;
 
         private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
         {
@@ -278,7 +280,13 @@ namespace V2SubAuto.Views
             StatusBadge.Background = s.IsRunning ? BrushBadgeRunning : BrushBadgeIdle;
 
             BtnRunNow.IsEnabled = !s.IsRunning;
+            BtnServeSoFar.IsEnabled = s.IsRunning && !_isServingSoFar;
             BtnStopRun.IsEnabled = s.IsRunning;
+            if (!s.IsRunning)
+            {
+                _serveSoFarFeedbackSeq++;
+                BtnServeSoFar.Content = "⚡ Serve Passed So Far";
+            }
 
             var lastStr = s.LastCompletedUtc.HasValue
                 ? $"Last: {s.LastCompletedUtc.Value.ToLocalTime():HH:mm:ss}"
@@ -432,6 +440,48 @@ namespace V2SubAuto.Views
         {
             SyncAndSaveSubscriptions(logChange: false);
             _ = Task.Run(() => _orchestrator.RunPipelineAsync());
+        }
+
+        private async void BtnServeSoFar_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isServingSoFar) return;
+            _isServingSoFar = true;
+            BtnServeSoFar.IsEnabled = false;
+            var seq = ++_serveSoFarFeedbackSeq;
+
+            try
+            {
+                var (servedCount, _) = await Task.Run(() => _orchestrator.ServePassedSoFar());
+                if (_exitCts.IsCancellationRequested) return;
+
+                BtnServeSoFar.Content = servedCount > 0
+                    ? $"✓ Served {servedCount:N0}"
+                    : "No Passes Yet";
+            }
+            catch (Exception ex)
+            {
+                LogWarning($"Failed to serve configs passed so far: {ex.Message}");
+            }
+            finally
+            {
+                _isServingSoFar = false;
+                if (!_exitCts.IsCancellationRequested)
+                {
+                    BtnServeSoFar.IsEnabled = _orchestrator.CurrentSnapshot.IsRunning;
+                }
+            }
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2), _exitCts.Token);
+                if (seq == _serveSoFarFeedbackSeq)
+                {
+                    BtnServeSoFar.Content = "⚡ Serve Passed So Far";
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
         }
 
         private void BtnStopRun_Click(object sender, RoutedEventArgs e)
