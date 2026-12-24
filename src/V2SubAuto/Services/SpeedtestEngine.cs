@@ -227,8 +227,12 @@ namespace V2SubAuto.Services
             }
 
             bool allowInsecure = settings.AllowInsecureAndUnencrypted;
-            var xrayNodes = nodes.Where(n => CoreConfigGenerator.ResolveCoreEngine(n, allowInsecure) == CoreEngineType.Xray).ToList();
-            var singboxNodes = nodes.Where(n => CoreConfigGenerator.ResolveCoreEngine(n, allowInsecure) == CoreEngineType.SingBox).ToList();
+            var xrayPath = _settingsService.ResolvePath(settings.XrayExecutablePath);
+            var singboxPath = _settingsService.ResolvePath(settings.SingboxExecutablePath);
+            bool singboxAvailable = File.Exists(singboxPath);
+
+            var xrayNodes = nodes.Where(n => CoreConfigGenerator.ResolveCoreEngine(n, allowInsecure, singboxAvailable) == CoreEngineType.Xray).ToList();
+            var singboxNodes = nodes.Where(n => CoreConfigGenerator.ResolveCoreEngine(n, allowInsecure, singboxAvailable) == CoreEngineType.SingBox).ToList();
 
             using var globalProbeGate = new SemaphoreSlim(MaxGlobalRealPingConcurrency, MaxGlobalRealPingConcurrency);
             var tasks = new List<Task>(2);
@@ -237,7 +241,7 @@ namespace V2SubAuto.Services
             {
                 tasks.Add(RunRealPingCoreGroupAsync(
                     CoreEngineType.Xray,
-                    _settingsService.ResolvePath(settings.XrayExecutablePath),
+                    xrayPath,
                     xrayNodes,
                     pageSize,
                     settings,
@@ -251,7 +255,7 @@ namespace V2SubAuto.Services
             {
                 tasks.Add(RunRealPingCoreGroupAsync(
                     CoreEngineType.SingBox,
-                    _settingsService.ResolvePath(settings.SingboxExecutablePath),
+                    singboxPath,
                     singboxNodes,
                     pageSize,
                     settings,
@@ -454,8 +458,9 @@ namespace V2SubAuto.Services
             var speedTimeout = TimeSpan.FromSeconds(Math.Max(2, settings.SpeedTestTimeoutSeconds));
             bool allowInsecure = settings.AllowInsecureAndUnencrypted;
 
-            var xrayNodes = ordered.Where(n => CoreConfigGenerator.ResolveCoreEngine(n, allowInsecure) == CoreEngineType.Xray).ToList();
-            var singboxNodes = ordered.Where(n => CoreConfigGenerator.ResolveCoreEngine(n, allowInsecure) == CoreEngineType.SingBox).ToList();
+            bool singboxAvailable = File.Exists(singboxPath);
+            var xrayNodes = ordered.Where(n => CoreConfigGenerator.ResolveCoreEngine(n, allowInsecure, singboxAvailable) == CoreEngineType.Xray).ToList();
+            var singboxNodes = ordered.Where(n => CoreConfigGenerator.ResolveCoreEngine(n, allowInsecure, singboxAvailable) == CoreEngineType.SingBox).ToList();
 
             // Only early-stop when a single engine is active and a positive speed threshold is set
             // so DelayAscending never cancels lower-latency nodes running in the other engine.

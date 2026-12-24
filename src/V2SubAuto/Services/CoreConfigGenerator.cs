@@ -232,14 +232,24 @@ namespace V2SubAuto.Services
         }
 
         /// <summary>
-        /// Selects which core engine should test a node. When AllowInsecureAndUnencrypted is enabled,
-        /// unencrypted VLESS/Trojan and insecure TLS nodes on sing-box-compatible transports are routed
-        /// to sing-box (which natively allows plaintext VLESS/Trojan and tls.insecure=true).
+        /// Selects which core engine should test a node.
+        /// - Routes WebSocket (ws) nodes to sing-box when sing-box is available, since Xray-core
+        ///   deprecated WebSocket transport and plans to remove it in favor of XHTTP.
+        /// - When AllowInsecureAndUnencrypted is enabled, routes unencrypted VLESS/Trojan and insecure TLS
+        ///   nodes on sing-box-compatible transports to sing-box (which natively allows plaintext
+        ///   VLESS/Trojan and tls.insecure=true).
         /// </summary>
-        public static CoreEngineType ResolveCoreEngine(ProxyNode n, bool allowInsecureAndUnencrypted)
+        public static CoreEngineType ResolveCoreEngine(ProxyNode n, bool allowInsecureAndUnencrypted, bool singboxAvailable = true)
         {
             if (n.CoreType == CoreEngineType.SingBox)
                 return CoreEngineType.SingBox;
+
+            if (singboxAvailable &&
+                string.Equals(n.Network, "ws", StringComparison.OrdinalIgnoreCase) &&
+                CanRunInSingbox(n))
+            {
+                return CoreEngineType.SingBox;
+            }
 
             if (allowInsecureAndUnencrypted &&
                 (IsUnencryptedVlessOrTrojan(n) || IsInsecureTlsNode(n)) &&
@@ -942,9 +952,11 @@ namespace V2SubAuto.Services
             if (net is "ws" or "httpupgrade" or "h2" or "xhttp" or "splithttp" && !IsValidUrlPath(n.Path))
                 return null;
 
+            // Normalize legacy "splithttp" alias to canonical "xhttp" for future Xray compatibility
+            var effectiveNet = net == "splithttp" ? "xhttp" : net;
             var stream = new JsonObject
             {
-                ["network"] = net
+                ["network"] = effectiveNet
             };
 
             // Security
@@ -1043,7 +1055,7 @@ namespace V2SubAuto.Services
                             // Ignore malformed extra JSON
                         }
                     }
-                    stream[net == "xhttp" ? "xhttpSettings" : "splithttpSettings"] = xh;
+                    stream["xhttpSettings"] = xh;
                     break;
                 }
                 case "grpc":
@@ -1377,14 +1389,21 @@ namespace V2SubAuto.Services
             {
                 case "ws":
                 {
+                    ParseSingboxWsPath(n.Path, out var wsPath, out var maxEarlyData);
                     var ws = new JsonObject
                     {
                         ["type"] = "ws",
-                        ["path"] = string.IsNullOrEmpty(n.Path) ? "/" : n.Path
+                        ["path"] = wsPath
                     };
-                    if (!string.IsNullOrEmpty(n.Host))
+                    var host = FirstHost(n.Host);
+                    if (!string.IsNullOrEmpty(host))
                     {
-                        ws["headers"] = new JsonObject { ["Host"] = n.Host };
+                        ws["headers"] = new JsonObject { ["Host"] = host };
+                    }
+                    if (maxEarlyData > 0)
+                    {
+                        ws["max_early_data"] = maxEarlyData;
+                        ws["early_data_header_name"] = "Sec-WebSocket-Protocol";
                     }
                     return ws;
                 }
@@ -1501,6 +1520,57 @@ namespace V2SubAuto.Services
             catch { }
 
             return null;
+        }
+
+        /// <summary>
+        /// Translates Xray-style WebSocket early-data query parameters (e.g. "/?ed=2048")
+        /// into sing-box's max_early_data + Sec-WebSocket-Protocol header fields.
+        /// </summary>
+        private static void ParseSingboxWsPath(string? rawPath, out string cleanPath, out int maxEarlyData)
+        {
+            maxEarlyData = 0;
+            if (string.IsNullOrEmpty(rawPath))
+            {
+                cleanPath = "/";
+                return;
+            }
+
+            int qIdx = rawPath.IndexOf('?');
+            if (qIdx < 0)
+            {
+                cleanPath = rawPath;
+                return;
+            }
+
+            var basePath = qIdx == 0 ? "/" : rawPath[..qIdx];
+            var queryPart = rawPath[(qIdx + 1)..];
+            var keptParams = new List<string>();
+            bool foundEd = false;
+
+            foreach (var segment in queryPart.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eqIdx = segment.IndexOf('=');
+                if (!foundEd && eqIdx > 0 &&
+                    segment.AsSpan(0, eqIdx).Equals("ed", StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(segment.AsSpan(eqIdx + 1), NumberStyles.None, CultureInfo.InvariantCulture, out int edVal) &&
+                    edVal > 0)
+                {
+                    maxEarlyData = edVal;
+                    foundEd = true;
+                    continue;
+                }
+                keptParams.Add(segment);
+            }
+
+            if (!foundEd)
+            {
+                cleanPath = rawPath;
+                return;
+            }
+
+            cleanPath = keptParams.Count > 0
+                ? $"{basePath}?{string.Join('&', keptParams)}"
+                : basePath;
         }
 
         private static string FirstHost(string? host)

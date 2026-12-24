@@ -228,8 +228,28 @@ namespace V2SubAuto.Services
             }
         }
 
-        private static bool IsUdpOnly(ProxyNode n) =>
-            n.Protocol is ProxyProtocol.Hysteria2 or ProxyProtocol.Tuic or ProxyProtocol.WireGuard;
+        private static bool IsUdpOnly(ProxyNode n)
+        {
+            if (n.Protocol is ProxyProtocol.Hysteria2 or ProxyProtocol.Tuic or ProxyProtocol.WireGuard)
+                return true;
+
+            var net = (n.Network ?? string.Empty).Trim();
+            if (net.Equals("kcp", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            // XHTTP over HTTP/3 (ALPN strictly "h3") runs over QUIC/UDP rather than TCP
+            if ((net.Equals("xhttp", StringComparison.OrdinalIgnoreCase) ||
+                 net.Equals("splithttp", StringComparison.OrdinalIgnoreCase)) &&
+                string.Equals(n.StreamSecurity, "tls", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(n.Alpn))
+            {
+                var alpns = n.Alpn.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (alpns.Length > 0 && alpns.All(a => a.Equals("h3", StringComparison.OrdinalIgnoreCase)))
+                    return true;
+            }
+
+            return false;
+        }
 
         public async Task RunPipelineAsync()
         {
@@ -350,7 +370,7 @@ namespace V2SubAuto.Services
                     int udpBypassed = current.Count - tcpCandidates.Count;
                     if (udpBypassed > 0)
                     {
-                        Log($"Bypassing Tcping for {udpBypassed} UDP-only config(s) (Hysteria2/TUIC/WireGuard).");
+                        Log($"Bypassing Tcping for {udpBypassed} UDP-only config(s) (Hysteria2/TUIC/WireGuard/mKCP/XHTTP-H3).");
                     }
 
                     UpdateStage("3/7 Testing Tcping", $"Testing TCP latency on {tcpCandidates.Count} configs...", 15);
