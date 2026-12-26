@@ -61,6 +61,7 @@ namespace V2SubAuto.Services
         /// LAN-accessible Share URL when LAN access is explicitly enabled and a private LAN IP is bound,
         /// otherwise loopback-only Share URL (including access token).
         /// </summary>
+        public bool RequireAuthToken => _server.RequireAuthToken;
         public string ShareUrl => _server.LanSubscriptionUrl ?? _server.SubscriptionUrl;
         public string LocalShareUrl => _server.SubscriptionUrl;
         public string DisplayShareUrl => _server.DisplayLanSubscriptionUrl ?? _server.DisplaySubscriptionUrl;
@@ -79,7 +80,7 @@ namespace V2SubAuto.Services
             _server.OnNetworkChanged += () => OnStatusChanged?.Invoke();
         }
 
-        public bool ApplyConfiguration(string? folderPath, string? groupName, int port, bool allowLan = false, string? accessToken = null)
+        public bool ApplyConfiguration(string? folderPath, string? groupName, int port, bool allowLan = false, string? accessToken = null, bool requireAuthToken = true)
         {
             bool serverOk;
             lock (_syncLock)
@@ -114,8 +115,9 @@ namespace V2SubAuto.Services
                     bool needRestart = !_server.IsRunning
                         || _server.Port != port
                         || _server.AllowLanAccess != allowLan
-                        || !string.Equals(_server.AccessToken, _accessToken, StringComparison.Ordinal);
-                    serverOk = needRestart ? _server.Start(port, allowLan, _accessToken) : true;
+                        || _server.RequireAuthToken != requireAuthToken
+                        || (requireAuthToken && !string.Equals(_server.AccessToken, _accessToken, StringComparison.Ordinal));
+                    serverOk = needRestart ? _server.Start(port, allowLan, _accessToken, requireAuthToken) : true;
                     SetupWatcherLocked();
                 }
             }

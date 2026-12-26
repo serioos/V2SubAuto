@@ -49,6 +49,7 @@ namespace V2SubAuto.Services
         private int _configCount;
         private DateTime? _lastUpdatedUtc;
         private string _profileTitle = "V2SubAuto";
+        private bool _requireAuthToken = true;
         private string _accessToken = string.Empty;
         private byte[] _accessTokenBytes = Array.Empty<byte>();
         private volatile bool _isRunning;
@@ -60,6 +61,10 @@ namespace V2SubAuto.Services
         public bool AllowLanAccess { get; private set; }
         public bool IsRunning => _isRunning;
         public string? LanIpAddress { get; private set; }
+        public bool RequireAuthToken
+        {
+            get { lock (_lock) return _requireAuthToken; }
+        }
         public string AccessToken
         {
             get { lock (_lock) return _accessToken; }
@@ -84,9 +89,14 @@ namespace V2SubAuto.Services
 
         private string AppendToken(string baseUrl)
         {
+            bool requireToken;
             string token;
-            lock (_lock) token = _accessToken;
-            return string.IsNullOrEmpty(token)
+            lock (_lock)
+            {
+                requireToken = _requireAuthToken;
+                token = _accessToken;
+            }
+            return !requireToken || string.IsNullOrEmpty(token)
                 ? baseUrl
                 : $"{baseUrl}?token={Uri.EscapeDataString(token)}";
         }
@@ -113,20 +123,23 @@ namespace V2SubAuto.Services
             }
         }
 
-        public bool Start(int port, bool allowLan = false, string? accessToken = null)
+        public bool Start(int port, bool allowLan = false, string? accessToken = null, bool requireAuthToken = true)
         {
             lock (_lifecycleLock)
             {
                 StopInternal();
 
-                var effectiveToken = string.IsNullOrWhiteSpace(accessToken)
-                    ? SettingsService.GenerateAccessToken()
-                    : accessToken.Trim();
+                var effectiveToken = requireAuthToken
+                    ? (string.IsNullOrWhiteSpace(accessToken)
+                        ? SettingsService.GenerateAccessToken()
+                        : accessToken.Trim())
+                    : string.Empty;
 
                 lock (_lock)
                 {
+                    _requireAuthToken = requireAuthToken;
                     _accessToken = effectiveToken;
-                    _accessTokenBytes = Encoding.UTF8.GetBytes(effectiveToken);
+                    _accessTokenBytes = requireAuthToken ? Encoding.UTF8.GetBytes(effectiveToken) : Array.Empty<byte>();
                 }
 
                 var detectedLanIp = allowLan ? DetectPreferredLanIpv4() : null;
@@ -183,16 +196,17 @@ namespace V2SubAuto.Services
                         _networkSubscribed = true;
                     }
 
+                    var authNote = requireAuthToken ? "token required" : "legacy mode, no token";
                     if (allowLan)
                     {
                         var lanText = !string.IsNullOrEmpty(DisplayLanSubscriptionUrl)
-                            ? $" and private LAN interface {DisplayLanSubscriptionUrl} (token required)"
-                            : " (no private RFC1918 LAN IP detected; listening on localhost only, token required)";
+                            ? $" and private LAN interface {DisplayLanSubscriptionUrl} ({authNote})"
+                            : $" (no private RFC1918 LAN IP detected; listening on localhost only, {authNote})";
                         OnLog?.Invoke($"{ServerDisplayName} listening locally at {DisplaySubscriptionUrl}{lanText}");
                     }
                     else
                     {
-                        OnLog?.Invoke($"{ServerDisplayName} listening at {DisplaySubscriptionUrl} (localhost only, token required)");
+                        OnLog?.Invoke($"{ServerDisplayName} listening at {DisplaySubscriptionUrl} (localhost only, {authNote})");
                     }
 
                     return true;
@@ -223,6 +237,7 @@ namespace V2SubAuto.Services
             string? nextIp;
             int currentPort;
             string currentToken;
+            bool currentRequireAuth;
             bool shouldRebind = false;
 
             lock (_lifecycleLock)
@@ -235,7 +250,11 @@ namespace V2SubAuto.Services
                 {
                     shouldRebind = true;
                     currentPort = Port;
-                    lock (_lock) currentToken = _accessToken;
+                    lock (_lock)
+                    {
+                        currentToken = _accessToken;
+                        currentRequireAuth = _requireAuthToken;
+                    }
                 }
                 else
                 {
@@ -246,7 +265,7 @@ namespace V2SubAuto.Services
             if (shouldRebind)
             {
                 // Rebind specifically to the new private LAN interface rather than 0.0.0.0
-                if (Start(currentPort, allowLan: true, accessToken: currentToken))
+                if (Start(currentPort, allowLan: true, accessToken: currentToken, requireAuthToken: currentRequireAuth))
                 {
                     if (!string.IsNullOrEmpty(DisplayLanSubscriptionUrl))
                         OnLog?.Invoke($"{ServerDisplayName} private LAN IP updated: {DisplayLanSubscriptionUrl}");
@@ -496,11 +515,16 @@ namespace V2SubAuto.Services
 
         private bool IsAuthorized(string? authorizationHeader, string queryPart)
         {
+            bool requireToken;
             byte[] expectedBytes;
             lock (_lock)
             {
+                requireToken = _requireAuthToken;
                 expectedBytes = _accessTokenBytes;
             }
+
+            if (!requireToken)
+                return true;
 
             if (expectedBytes.Length == 0)
                 return false;

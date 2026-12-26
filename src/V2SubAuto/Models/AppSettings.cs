@@ -129,6 +129,7 @@ namespace V2SubAuto.Models
         // Local Subscription Server (hosts V2SubAuto-tested configs; loopback-only by default)
         public int LocalServerPort { get; set; } = 18080;
         public bool AllowLanAccess { get; set; } = false;
+        public bool UseLegacyUnauthenticatedUrls { get; set; } = false;
         public string LocalServerAccessToken { get; set; } = string.Empty;
         public bool AppendMetricsToRemarks { get; set; } = true;
         public SortOrderMode OutputSortMode { get; set; } = SortOrderMode.SpeedDescending;
@@ -172,6 +173,7 @@ namespace V2SubAuto.Models
             MinDownloadSpeedMBps = MinDownloadSpeedMBps,
             LocalServerPort = LocalServerPort,
             AllowLanAccess = AllowLanAccess,
+            UseLegacyUnauthenticatedUrls = UseLegacyUnauthenticatedUrls,
             LocalServerAccessToken = LocalServerAccessToken,
             AppendMetricsToRemarks = AppendMetricsToRemarks,
             OutputSortMode = OutputSortMode,

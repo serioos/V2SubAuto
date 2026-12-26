@@ -155,9 +155,10 @@ namespace V2SubAuto.Views
             }
             else
             {
+                var shareAuthLabel = _shareService.RequireAuthToken ? "token required" : "legacy · no token";
                 var scopeLabel = _shareService.AllowLanAccess && !string.IsNullOrEmpty(_shareService.LanIpAddress)
-                    ? "LAN · token required"
-                    : "localhost · token required";
+                    ? $"LAN · {shareAuthLabel}"
+                    : $"localhost · {shareAuthLabel}";
                 TxtShareUrl.Text = $"{_shareService.DisplayShareUrl} ({scopeLabel})";
                 TxtShareUrl.Foreground = BrushShareActive;
                 BtnCopyShareUrl.IsEnabled = true;
@@ -185,13 +186,15 @@ namespace V2SubAuto.Views
             }
             else if (!_localServer.AllowLanAccess)
             {
-                TxtLanSubUrl.Text = $"{_localServer.DisplaySubscriptionUrl} (localhost · token required)";
+                var localAuthLabel = _localServer.RequireAuthToken ? "token required" : "legacy · no token";
+                TxtLanSubUrl.Text = $"{_localServer.DisplaySubscriptionUrl} (localhost · {localAuthLabel})";
                 TxtLanSubUrl.Foreground = BrushLanActive;
                 BtnCopyLanUrl.IsEnabled = true;
             }
             else if (!string.IsNullOrEmpty(_localServer.DisplayLanSubscriptionUrl))
             {
-                TxtLanSubUrl.Text = $"{_localServer.DisplayLanSubscriptionUrl} (LAN · token required)";
+                var localAuthLabel = _localServer.RequireAuthToken ? "token required" : "legacy · no token";
+                TxtLanSubUrl.Text = $"{_localServer.DisplayLanSubscriptionUrl} (LAN · {localAuthLabel})";
                 TxtLanSubUrl.Foreground = BrushLanActive;
                 BtnCopyLanUrl.IsEnabled = true;
             }
@@ -227,6 +230,7 @@ namespace V2SubAuto.Views
 
             TxtLocalPort.Text = _settings.LocalServerPort.ToString(CultureInfo.InvariantCulture);
             ChkAllowLan.IsChecked = _settings.AllowLanAccess;
+            ChkLegacyNoToken.IsChecked = _settings.UseLegacyUnauthenticatedUrls;
             ChkAppendMetrics.IsChecked = _settings.AppendMetricsToRemarks;
             CmbSortOrder.SelectedIndex = _settings.OutputSortMode == SortOrderMode.DelayAscending ? 1 : 0;
             TxtMaxOutput.Text = _settings.MaxOutputConfigs.ToString(CultureInfo.InvariantCulture);
@@ -503,7 +507,8 @@ namespace V2SubAuto.Views
             try
             {
                 Clipboard.SetText(_shareService.ShareUrl);
-                AppendLog($"[{DateTime.Now:HH:mm:ss}] Copied Share URL (with access token): {_shareService.DisplayShareUrl}");
+                var tokenNote = _shareService.RequireAuthToken ? " (with access token)" : string.Empty;
+                AppendLog($"[{DateTime.Now:HH:mm:ss}] Copied Share URL{tokenNote}: {_shareService.DisplayShareUrl}");
             }
             catch { }
         }
@@ -537,7 +542,8 @@ namespace V2SubAuto.Views
                 _settings.V2RayNSubscriptionGroup,
                 _settings.ShareServerPort,
                 _settings.ShareAllowLanAccess,
-                _settings.ShareServerAccessToken);
+                _settings.ShareServerAccessToken,
+                !_settings.UseLegacyUnauthenticatedUrls);
 
             if (!started)
             {
@@ -556,7 +562,8 @@ namespace V2SubAuto.Views
                             _settings.V2RayNSubscriptionGroup,
                             oldSharePort,
                             oldShareAllowLan,
-                            _settings.ShareServerAccessToken);
+                            _settings.ShareServerAccessToken,
+                            !_settings.UseLegacyUnauthenticatedUrls);
                     }
                 }
 
@@ -579,7 +586,8 @@ namespace V2SubAuto.Views
             try
             {
                 Clipboard.SetText(urlToCopy);
-                AppendLog($"[{DateTime.Now:HH:mm:ss}] Copied subscription URL (with access token): {displayUrl}");
+                var tokenNote = _localServer.RequireAuthToken ? " (with access token)" : string.Empty;
+                AppendLog($"[{DateTime.Now:HH:mm:ss}] Copied subscription URL{tokenNote}: {displayUrl}");
             }
             catch { }
         }
@@ -898,6 +906,7 @@ namespace V2SubAuto.Views
 
                 int oldPort = _settings.LocalServerPort;
                 bool oldAllowLan = _settings.AllowLanAccess;
+                bool oldLegacyNoToken = _settings.UseLegacyUnauthenticatedUrls;
                 bool wasServerRunning = _localServer.IsRunning;
 
                 _settings.AutoStartWithWindows = ChkAutoStart.IsChecked == true;
@@ -907,6 +916,7 @@ namespace V2SubAuto.Views
                 _settings.RefreshIntervalMinutes = interval;
                 _settings.LocalServerPort = port;
                 _settings.AllowLanAccess = ChkAllowLan.IsChecked == true;
+                _settings.UseLegacyUnauthenticatedUrls = ChkLegacyNoToken.IsChecked == true;
 
                 _settings.AppendMetricsToRemarks = ChkAppendMetrics.IsChecked == true;
                 _settings.OutputSortMode = CmbSortOrder.SelectedIndex == 1
@@ -939,9 +949,11 @@ namespace V2SubAuto.Views
                 _settings.SingboxExecutablePath = singboxPathInput;
 
                 bool portWarning = false;
-                if (oldPort != _settings.LocalServerPort || oldAllowLan != _settings.AllowLanAccess || !wasServerRunning)
+                bool requireToken = !_settings.UseLegacyUnauthenticatedUrls;
+                bool authModeChanged = oldLegacyNoToken != _settings.UseLegacyUnauthenticatedUrls;
+                if (oldPort != _settings.LocalServerPort || oldAllowLan != _settings.AllowLanAccess || authModeChanged || !wasServerRunning)
                 {
-                    bool started = _localServer.Start(_settings.LocalServerPort, _settings.AllowLanAccess, _settings.LocalServerAccessToken);
+                    bool started = _localServer.Start(_settings.LocalServerPort, _settings.AllowLanAccess, _settings.LocalServerAccessToken, requireToken);
                     if (!started)
                     {
                         portWarning = true;
@@ -957,10 +969,22 @@ namespace V2SubAuto.Views
                             ChkAllowLan.IsChecked = oldAllowLan;
                             if (wasServerRunning)
                             {
-                                _localServer.Start(oldPort, oldAllowLan, _settings.LocalServerAccessToken);
+                                _localServer.Start(oldPort, oldAllowLan, _settings.LocalServerAccessToken, requireToken);
                             }
                         }
                     }
+                    UpdateSubscriptionUrlDisplay();
+                }
+
+                if (authModeChanged && _shareService.IsConfigured)
+                {
+                    _shareService.ApplyConfiguration(
+                        _settings.V2RayNConfigFolder,
+                        _settings.V2RayNSubscriptionGroup,
+                        _settings.ShareServerPort,
+                        _settings.ShareAllowLanAccess,
+                        _settings.ShareServerAccessToken,
+                        requireToken);
                     UpdateSubscriptionUrlDisplay();
                 }
 

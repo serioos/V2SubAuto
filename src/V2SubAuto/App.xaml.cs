@@ -114,10 +114,12 @@ namespace V2SubAuto
             Action<string> captureShareLog = msg => startupLogs.Add(msg);
             _localServer.OnLog += captureLocalLog;
 
+            bool requireToken = !_settings.UseLegacyUnauthenticatedUrls;
             bool serverStarted = _localServer.Start(
                 _settings.LocalServerPort,
                 _settings.AllowLanAccess,
-                _settings.LocalServerAccessToken);
+                _settings.LocalServerAccessToken,
+                requireToken);
 
             _shareService = new V2RayNShareService();
             _shareService.OnLog += captureShareLog;
@@ -126,7 +128,8 @@ namespace V2SubAuto
                 _settings.V2RayNSubscriptionGroup,
                 _settings.ShareServerPort,
                 _settings.ShareAllowLanAccess,
-                _settings.ShareServerAccessToken);
+                _settings.ShareServerAccessToken,
+                requireToken);
 
             _localServer.OnLog -= captureLocalLog;
             _shareService.OnLog -= captureShareLog;
@@ -271,7 +274,8 @@ namespace V2SubAuto
                     if (_shareService.IsConfigured && _shareService.IsRunning && !string.IsNullOrEmpty(_shareService.ShareUrl))
                     {
                         Clipboard.SetText(_shareService.ShareUrl);
-                        _trayIcon?.ShowBalloonTip(2000, "V2SubAuto", $"Copied {_shareService.DisplayShareUrl} (with access token)", System.Windows.Forms.ToolTipIcon.Info);
+                        var tokenSuffix = _shareService.RequireAuthToken ? " (with access token)" : string.Empty;
+                        _trayIcon?.ShowBalloonTip(2000, "V2SubAuto", $"Copied {_shareService.DisplayShareUrl}{tokenSuffix}", System.Windows.Forms.ToolTipIcon.Info);
                     }
                     else
                     {
@@ -294,7 +298,8 @@ namespace V2SubAuto
                         var urlToCopy = _localServer.LanSubscriptionUrl ?? _localServer.SubscriptionUrl;
                         var displayUrl = _localServer.DisplayLanSubscriptionUrl ?? _localServer.DisplaySubscriptionUrl;
                         Clipboard.SetText(urlToCopy);
-                        _trayIcon?.ShowBalloonTip(2000, "V2SubAuto", $"Copied {displayUrl} (with access token)", System.Windows.Forms.ToolTipIcon.Info);
+                        var tokenSuffix = _localServer.RequireAuthToken ? " (with access token)" : string.Empty;
+                        _trayIcon?.ShowBalloonTip(2000, "V2SubAuto", $"Copied {displayUrl}{tokenSuffix}", System.Windows.Forms.ToolTipIcon.Info);
                     }
                     else
                     {
