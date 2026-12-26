@@ -1,6 +1,9 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
@@ -19,6 +22,9 @@ namespace V2SubAuto.Services
         public const int MaxMixedConcurrencyCount = 64;
         public const int MaxSpeedTestTimeoutSeconds = 120;
 
+        private const string DpapiMagicPrefix = "V2SA_DPAPI_V1:";
+        private static readonly byte[] CacheEntropy = Encoding.UTF8.GetBytes("V2SubAuto.SubscriptionCache.v1");
+
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
             WriteIndented = true,
@@ -31,6 +37,7 @@ namespace V2SubAuto.Services
 
         public string BaseDirectory { get; }
         public string DataDirectory { get; }
+        public bool IsPortableMode { get; }
         public string SettingsPath { get; }
         public string LastSubBase64Path { get; }
         public string LastSubRawPath { get; }
@@ -38,11 +45,62 @@ namespace V2SubAuto.Services
         public SettingsService()
         {
             BaseDirectory = AppContext.BaseDirectory;
-            DataDirectory = Path.Combine(BaseDirectory, "data");
+            (DataDirectory, IsPortableMode) = ResolveDataDirectory(BaseDirectory);
             Directory.CreateDirectory(DataDirectory);
             SettingsPath = Path.Combine(DataDirectory, "settings.json");
             LastSubBase64Path = Path.Combine(DataDirectory, "last_sub_base64.txt");
             LastSubRawPath = Path.Combine(DataDirectory, "last_sub_raw.txt");
+        }
+
+        private static (string Dir, bool Portable) ResolveDataDirectory(string baseDir)
+        {
+            var localDataDir = Path.Combine(baseDir, "data");
+            bool explicitPortableFlag = File.Exists(Path.Combine(baseDir, "portable.flag"));
+            bool existingPortableSettings = File.Exists(Path.Combine(localDataDir, "settings.json"));
+
+            if ((explicitPortableFlag || existingPortableSettings) && IsDirectoryWritable(localDataDir))
+            {
+                return (localDataDir, true);
+            }
+
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrWhiteSpace(localAppData))
+            {
+                var userDataDir = Path.Combine(localAppData, "V2SubAuto");
+                try
+                {
+                    Directory.CreateDirectory(userDataDir);
+                    return (userDataDir, false);
+                }
+                catch
+                {
+                    // Fall through to app-local data dir if LocalAppData is inaccessible
+                }
+            }
+
+            return (localDataDir, true);
+        }
+
+        private static bool IsDirectoryWritable(string dir)
+        {
+            try
+            {
+                Directory.CreateDirectory(dir);
+                var probe = Path.Combine(dir, $".write_probe_{Guid.NewGuid():N}.tmp");
+                File.WriteAllText(probe, string.Empty);
+                File.Delete(probe);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static string GenerateAccessToken()
+        {
+            var bytes = RandomNumberGenerator.GetBytes(32);
+            return Convert.ToBase64String(bytes).Replace('+', '-').Replace('/', '_').TrimEnd('=');
         }
 
         public AppSettings Load()
@@ -59,6 +117,8 @@ namespace V2SubAuto.Services
                     if (loaded != null)
                     {
                         var defaultsRef = new AppSettings();
+                        bool needsResave = false;
+
                         loaded.Subscriptions = (loaded.Subscriptions ?? new())
                             .Where(x => x != null)
                             .ToList();
@@ -113,6 +173,27 @@ namespace V2SubAuto.Services
                             loaded.ShareServerPort = defaultsRef.ShareServerPort;
                         if (loaded.ShareServerPort == loaded.LocalServerPort)
                             loaded.ShareServerPort = loaded.LocalServerPort < 65535 ? loaded.LocalServerPort + 1 : loaded.LocalServerPort - 1;
+
+                        if (string.IsNullOrWhiteSpace(loaded.LocalServerAccessToken) || loaded.LocalServerAccessToken.Trim().Length < 16)
+                        {
+                            loaded.LocalServerAccessToken = GenerateAccessToken();
+                            needsResave = true;
+                        }
+                        else
+                        {
+                            loaded.LocalServerAccessToken = loaded.LocalServerAccessToken.Trim();
+                        }
+
+                        if (string.IsNullOrWhiteSpace(loaded.ShareServerAccessToken) || loaded.ShareServerAccessToken.Trim().Length < 16)
+                        {
+                            loaded.ShareServerAccessToken = GenerateAccessToken();
+                            needsResave = true;
+                        }
+                        else
+                        {
+                            loaded.ShareServerAccessToken = loaded.ShareServerAccessToken.Trim();
+                        }
+
                         loaded.V2RayNConfigFolder = (loaded.V2RayNConfigFolder ?? string.Empty).Trim();
                         loaded.V2RayNSubscriptionGroup = (loaded.V2RayNSubscriptionGroup ?? string.Empty).Trim();
                         if (!Enum.IsDefined(typeof(SortOrderMode), loaded.OutputSortMode))
@@ -125,6 +206,12 @@ namespace V2SubAuto.Services
                             loaded.XrayExecutablePath = defaultsRef.XrayExecutablePath;
                         if (string.IsNullOrWhiteSpace(loaded.SingboxExecutablePath))
                             loaded.SingboxExecutablePath = defaultsRef.SingboxExecutablePath;
+
+                        if (needsResave)
+                        {
+                            try { Save(loaded); } catch { }
+                        }
+
                         return loaded;
                     }
                 }
@@ -141,7 +228,11 @@ namespace V2SubAuto.Services
                 shouldSaveDefaults = !fileExists;
             }
 
-            var defaults = new AppSettings();
+            var defaults = new AppSettings
+            {
+                LocalServerAccessToken = GenerateAccessToken(),
+                ShareServerAccessToken = GenerateAccessToken()
+            };
             if (shouldSaveDefaults)
             {
                 try { Save(defaults); } catch { }
@@ -192,9 +283,39 @@ namespace V2SubAuto.Services
             if (string.IsNullOrWhiteSpace(configuredPath))
                 return string.Empty;
 
-            return Path.IsPathFullyQualified(configuredPath)
-                ? Path.GetFullPath(configuredPath)
-                : Path.GetFullPath(Path.Combine(BaseDirectory, configuredPath));
+            if (Path.IsPathFullyQualified(configuredPath))
+                return Path.GetFullPath(configuredPath);
+
+            // Check user-writable DataDirectory first (for updated cores when installed in a read-only folder),
+            // then fall back to the bundled executable BaseDirectory.
+            var dataCandidate = Path.GetFullPath(Path.Combine(DataDirectory, configuredPath));
+            if (File.Exists(dataCandidate))
+                return dataCandidate;
+
+            var baseCandidate = Path.GetFullPath(Path.Combine(BaseDirectory, configuredPath));
+            if (File.Exists(baseCandidate))
+                return baseCandidate;
+
+            return IsPortableMode ? baseCandidate : dataCandidate;
+        }
+
+        public string ResolveWritableCorePath(string configuredPath)
+        {
+            if (string.IsNullOrWhiteSpace(configuredPath))
+                return string.Empty;
+
+            if (Path.IsPathFullyQualified(configuredPath))
+                return Path.GetFullPath(configuredPath);
+
+            if (IsPortableMode)
+            {
+                var baseCandidate = Path.GetFullPath(Path.Combine(BaseDirectory, configuredPath));
+                var baseDir = Path.GetDirectoryName(baseCandidate);
+                if (!string.IsNullOrWhiteSpace(baseDir) && IsDirectoryWritable(baseDir))
+                    return baseCandidate;
+            }
+
+            return Path.GetFullPath(Path.Combine(DataDirectory, configuredPath));
         }
 
         public void SaveLastSubscription(string rawContent, string base64Content)
@@ -204,8 +325,8 @@ namespace V2SubAuto.Services
                 lock (_saveLock)
                 {
                     Directory.CreateDirectory(DataDirectory);
-                    WriteTextAtomic(LastSubRawPath, rawContent);
-                    WriteTextAtomic(LastSubBase64Path, base64Content);
+                    WriteTextAtomic(LastSubRawPath, ProtectCacheText(rawContent ?? string.Empty));
+                    WriteTextAtomic(LastSubBase64Path, ProtectCacheText(base64Content ?? string.Empty));
                 }
             }
             catch
@@ -218,14 +339,79 @@ namespace V2SubAuto.Services
         {
             try
             {
-                var raw = File.Exists(LastSubRawPath) ? File.ReadAllText(LastSubRawPath) : string.Empty;
-                var b64 = File.Exists(LastSubBase64Path) ? File.ReadAllText(LastSubBase64Path) : string.Empty;
+                bool legacyPlaintextDetected = false;
+                var raw = ReadCacheFile(LastSubRawPath, ref legacyPlaintextDetected);
+                var b64 = ReadCacheFile(LastSubBase64Path, ref legacyPlaintextDetected);
+
+                // Transparently upgrade any legacy plaintext cache files to DPAPI-protected storage
+                if (legacyPlaintextDetected && OperatingSystem.IsWindows() &&
+                    (!string.IsNullOrWhiteSpace(raw) || !string.IsNullOrWhiteSpace(b64)))
+                {
+                    SaveLastSubscription(raw, b64);
+                }
+
                 return (raw, b64);
             }
             catch
             {
                 return (string.Empty, string.Empty);
             }
+        }
+
+        private static string ReadCacheFile(string path, ref bool legacyPlaintextDetected)
+        {
+            if (!File.Exists(path))
+                return string.Empty;
+
+            var text = File.ReadAllText(path);
+            if (string.IsNullOrEmpty(text))
+                return string.Empty;
+
+            if (text.StartsWith(DpapiMagicPrefix, StringComparison.Ordinal))
+            {
+                return UnprotectCacheText(text);
+            }
+
+            legacyPlaintextDetected = true;
+            return text;
+        }
+
+        private static string ProtectCacheText(string plaintext)
+        {
+            if (string.IsNullOrEmpty(plaintext) || !OperatingSystem.IsWindows())
+                return plaintext;
+
+            var plainBytes = Encoding.UTF8.GetBytes(plaintext);
+            if (TryDpapiProtect(plainBytes, CacheEntropy, out var protectedBytes))
+            {
+                return DpapiMagicPrefix + Convert.ToBase64String(protectedBytes);
+            }
+
+            return plaintext;
+        }
+
+        private static string UnprotectCacheText(string stored)
+        {
+            if (!stored.StartsWith(DpapiMagicPrefix, StringComparison.Ordinal))
+                return stored;
+
+            if (!OperatingSystem.IsWindows())
+                return string.Empty;
+
+            try
+            {
+                var protectedBytes = Convert.FromBase64String(stored.Substring(DpapiMagicPrefix.Length));
+                if (TryDpapiUnprotect(protectedBytes, CacheEntropy, out var plainBytes))
+                {
+                    return Encoding.UTF8.GetString(plainBytes);
+                }
+            }
+            catch
+            {
+                // Corrupt or different-user DPAPI blob
+            }
+
+            return string.Empty;
         }
 
         private static void WriteTextAtomic(string targetPath, string content)
@@ -257,6 +443,112 @@ namespace V2SubAuto.Services
                 }
                 catch { }
             }
+        }
+
+        // =====================================================================
+        // Win32 DPAPI (CryptProtectData / CryptUnprotectData, CurrentUser scope)
+        // =====================================================================
+        private const uint CryptProtectUiForbidden = 0x01;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DATA_BLOB
+        {
+            public int cbData;
+            public IntPtr pbData;
+        }
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CryptProtectData(
+            ref DATA_BLOB pDataIn,
+            string? szDataDescr,
+            ref DATA_BLOB pOptionalEntropy,
+            IntPtr pvReserved,
+            IntPtr pPromptStruct,
+            uint dwFlags,
+            out DATA_BLOB pDataOut);
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CryptUnprotectData(
+            ref DATA_BLOB pDataIn,
+            IntPtr ppszDataDescr,
+            ref DATA_BLOB pOptionalEntropy,
+            IntPtr pvReserved,
+            IntPtr pPromptStruct,
+            uint dwFlags,
+            out DATA_BLOB pDataOut);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr LocalFree(IntPtr hMem);
+
+        private static bool TryDpapiProtect(byte[] data, byte[] entropy, out byte[] protectedBytes)
+        {
+            protectedBytes = Array.Empty<byte>();
+            var inBlob = default(DATA_BLOB);
+            var entBlob = default(DATA_BLOB);
+            var outBlob = default(DATA_BLOB);
+
+            try
+            {
+                inBlob = AllocBlob(data);
+                entBlob = AllocBlob(entropy);
+
+                if (!CryptProtectData(ref inBlob, "V2SubAuto Subscription Cache", ref entBlob, IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out outBlob))
+                    return false;
+
+                protectedBytes = new byte[outBlob.cbData];
+                Marshal.Copy(outBlob.pbData, protectedBytes, 0, outBlob.cbData);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (inBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(inBlob.pbData);
+                if (entBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(entBlob.pbData);
+                if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+            }
+        }
+
+        private static bool TryDpapiUnprotect(byte[] protectedBytes, byte[] entropy, out byte[] plainBytes)
+        {
+            plainBytes = Array.Empty<byte>();
+            var inBlob = default(DATA_BLOB);
+            var entBlob = default(DATA_BLOB);
+            var outBlob = default(DATA_BLOB);
+
+            try
+            {
+                inBlob = AllocBlob(protectedBytes);
+                entBlob = AllocBlob(entropy);
+
+                if (!CryptUnprotectData(ref inBlob, IntPtr.Zero, ref entBlob, IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out outBlob))
+                    return false;
+
+                plainBytes = new byte[outBlob.cbData];
+                Marshal.Copy(outBlob.pbData, plainBytes, 0, outBlob.cbData);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (inBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(inBlob.pbData);
+                if (entBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(entBlob.pbData);
+                if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+            }
+        }
+
+        private static DATA_BLOB AllocBlob(byte[] bytes)
+        {
+            var ptr = Marshal.AllocHGlobal(bytes.Length);
+            Marshal.Copy(bytes, 0, ptr, bytes.Length);
+            return new DATA_BLOB { cbData = bytes.Length, pbData = ptr };
         }
     }
 }

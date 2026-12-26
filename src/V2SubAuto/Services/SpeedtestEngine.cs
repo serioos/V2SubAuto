@@ -989,7 +989,7 @@ namespace V2SubAuto.Services
                 using var headerLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, headerTimeoutCts.Token);
 
                 using var resp = await client.GetAsync(speedTestUrl, HttpCompletionOption.ResponseHeadersRead, headerLinkedCts.Token).ConfigureAwait(false);
-                if (!resp.IsSuccessStatusCode)
+                if (!resp.IsSuccessStatusCode || resp.StatusCode == HttpStatusCode.NoContent)
                 {
                     return (false, 0, $"Speedtest HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}) from {speedTestUrl}");
                 }
@@ -1076,7 +1076,11 @@ namespace V2SubAuto.Services
                 }
             }
 
-            bool effectiveConnected = connected && (totalBytes > 0 || error == null);
+            bool effectiveConnected = connected && totalBytes > 0;
+            if (connected && totalBytes <= 0 && string.IsNullOrEmpty(error))
+            {
+                error = $"Speedtest returned 0 bytes from {speedTestUrl}";
+            }
             return (effectiveConnected, Math.Round(maxBytesPerSecond / 1_000_000.0, 2), error);
         }
 

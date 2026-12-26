@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using V2SubAuto.Models;
 
@@ -18,6 +20,11 @@ namespace V2SubAuto.Services
         private static readonly Regex ListPrefixRegex = new(
             @"^(?:[-*•]\s+|\d+[.)]\s+)",
             RegexOptions.Compiled);
+
+        private static readonly HashSet<string> SensitiveSegmentKeywords = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "token", "key", "auth", "password", "pass", "secret", "api_key", "apikey", "access_token", "sub", "subscribe"
+        };
 
         public static SubscriptionImportResult ParseLines(
             IEnumerable<string> lines,
@@ -157,10 +164,97 @@ namespace V2SubAuto.Services
             if (TryParseHttpUrl(trimmed, out var uri))
             {
                 var portPart = uri.IsDefaultPort ? string.Empty : ":" + uri.Port;
-                return $"{uri.Scheme.ToLowerInvariant()}://{uri.Host.ToLowerInvariant()}{portPart}{uri.PathAndQuery}{uri.Fragment}";
+                var userInfoPart = string.Empty;
+                if (!string.IsNullOrEmpty(uri.UserInfo))
+                {
+                    // Preserve credential identity safely via SHA-256 hash so distinct userinfo feeds never collide
+                    // without storing raw credentials in dedup keys.
+                    var userInfoHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(uri.UserInfo)));
+                    userInfoPart = $"u:{userInfoHash}@";
+                }
+
+                return $"{uri.Scheme.ToLowerInvariant()}://{userInfoPart}{uri.Host.ToLowerInvariant()}{portPart}{uri.PathAndQuery}{uri.Fragment}";
             }
 
             return trimmed;
+        }
+
+        /// <summary>
+        /// Redacts credentials, query parameters, fragments, and token-like path segments from a URL
+        /// before writing it to UI logs, diagnostics, or error messages.
+        /// </summary>
+        public static string RedactUrlForLog(string? rawUrl)
+        {
+            if (string.IsNullOrWhiteSpace(rawUrl))
+                return "[empty URL]";
+
+            var trimmed = rawUrl.Trim();
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) || string.IsNullOrWhiteSpace(uri.Host))
+                return "[redacted invalid URL]";
+
+            var portPart = uri.IsDefaultPort ? string.Empty : ":" + uri.Port;
+            var hostPart = uri.HostNameType == UriHostNameType.IPv6 ? $"[{uri.Host}]" : uri.Host;
+
+            var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            var safeSegments = new List<string>(segments.Length);
+            bool redactNext = false;
+
+            for (int i = 0; i < segments.Length; i++)
+            {
+                var seg = segments[i];
+                if (redactNext || IsLikelySecretSegment(seg))
+                {
+                    safeSegments.Add("***");
+                    redactNext = false;
+                }
+                else
+                {
+                    safeSegments.Add(seg);
+                    if (SensitiveSegmentKeywords.Contains(seg))
+                    {
+                        redactNext = true;
+                    }
+                }
+            }
+
+            var pathPart = safeSegments.Count > 0 ? "/" + string.Join('/', safeSegments) : string.Empty;
+            var queryIndicator = !string.IsNullOrEmpty(uri.Query) ? "?***" : string.Empty;
+            return $"{uri.Scheme.ToLowerInvariant()}://{hostPart}{portPart}{pathPart}{queryIndicator}";
+        }
+
+        private static bool IsLikelySecretSegment(string segment)
+        {
+            if (string.IsNullOrEmpty(segment))
+                return false;
+
+            var lower = segment.ToLowerInvariant();
+            if (lower.Contains("token", StringComparison.Ordinal) ||
+                lower.Contains("secret", StringComparison.Ordinal) ||
+                lower.Contains("apikey", StringComparison.Ordinal) ||
+                lower.Contains("api_key", StringComparison.Ordinal) ||
+                lower.Contains("access_token", StringComparison.Ordinal) ||
+                lower.Contains("password", StringComparison.Ordinal) ||
+                lower.Contains("auth=", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            // Mask long token-like hex, base64url, or UUID segments (excluding common filenames with short extensions)
+            if (segment.Length >= 16 && !segment.Contains('.'))
+            {
+                bool hasDigit = false;
+                bool hasLetter = false;
+                foreach (char c in segment)
+                {
+                    if (char.IsDigit(c)) hasDigit = true;
+                    else if (char.IsLetter(c)) hasLetter = true;
+                }
+
+                if (hasDigit && hasLetter)
+                    return true;
+            }
+
+            return false;
         }
 
         public static string DeriveNameFromUri(Uri uri, int fallbackIndex)
@@ -182,7 +276,9 @@ namespace V2SubAuto.Services
             else if (segments.Length > 0)
             {
                 var last = segments[^1];
-                candidate = !string.IsNullOrWhiteSpace(last) ? $"{host}/{last}" : host;
+                candidate = !string.IsNullOrWhiteSpace(last) && !IsLikelySecretSegment(last)
+                    ? $"{host}/{last}"
+                    : host;
             }
             else
             {

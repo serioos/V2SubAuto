@@ -335,60 +335,35 @@ namespace V2SubAuto.Services
         private static void WithDbSnapshot(string folderPath, Action<SqliteConnection> action)
         {
             var sourceDb = Path.Combine(folderPath, DbFileName);
-            var tempDir = Path.Combine(Path.GetTempPath(), "V2SubAuto_v2rayn_" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(tempDir);
-
-            try
+            var sourceCsb = new SqliteConnectionStringBuilder
             {
-                var snapDb = Path.Combine(tempDir, DbFileName);
-                CopyFileSharedWithRetry(sourceDb, snapDb);
+                DataSource = sourceDb,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+                DefaultTimeout = 5
+            };
 
-                // Copy only the WAL sidecar (never -shm, which is tied to the live process's shared memory)
-                // and open the isolated temp snapshot ReadWrite so SQLite cleanly rebuilds -shm and replays WAL.
-                var walSource = sourceDb + "-wal";
-                if (File.Exists(walSource))
-                {
-                    try { CopyFileSharedWithRetry(walSource, snapDb + "-wal"); } catch { }
-                }
+            // Use SQLite's online backup API into an isolated in-memory database so the snapshot
+            // is transactionally consistent with live WAL writes and never tears main DB vs WAL.
+            using var memoryConn = new SqliteConnection("Data Source=:memory:;Pooling=False");
+            memoryConn.Open();
 
-                var csb = new SqliteConnectionStringBuilder
-                {
-                    DataSource = snapDb,
-                    Mode = SqliteOpenMode.ReadWrite,
-                    Pooling = false
-                };
-
-                using var conn = new SqliteConnection(csb.ConnectionString);
-                conn.Open();
-                action(conn);
-            }
-            finally
-            {
-                try
-                {
-                    if (Directory.Exists(tempDir))
-                        Directory.Delete(tempDir, recursive: true);
-                }
-                catch { }
-            }
-        }
-
-        private static void CopyFileSharedWithRetry(string sourcePath, string destPath)
-        {
             for (int attempt = 1; ; attempt++)
             {
                 try
                 {
-                    using var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    using var dst = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                    src.CopyTo(dst);
-                    return;
+                    using var sourceConn = new SqliteConnection(sourceCsb.ConnectionString);
+                    sourceConn.Open();
+                    sourceConn.BackupDatabase(memoryConn);
+                    break;
                 }
-                catch (IOException) when (attempt < 3)
+                catch (SqliteException) when (attempt < 3)
                 {
                     Thread.Sleep(150 * attempt);
                 }
             }
+
+            action(memoryConn);
         }
 
         private static string? FindTableName(SqliteConnection conn, string expectedName)

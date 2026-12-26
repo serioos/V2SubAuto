@@ -25,6 +25,7 @@ namespace V2SubAuto.Views
         public string SelectedFolderPath { get; private set; } = string.Empty;
         public string SelectedGroupName { get; private set; } = string.Empty;
         public int SelectedSharePort { get; private set; } = 18081;
+        public bool SelectedAllowLan { get; private set; }
 
         private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
         {
@@ -37,7 +38,8 @@ namespace V2SubAuto.Views
             string currentFolderPath,
             string currentGroupName,
             int currentSharePort,
-            int lanServerPort)
+            int lanServerPort,
+            bool currentAllowLan = false)
         {
             InitializeComponent();
             _lanServerPort = lanServerPort;
@@ -55,6 +57,7 @@ namespace V2SubAuto.Views
             _isInitializing = true;
             TxtFolderPath.Text = currentFolderPath ?? string.Empty;
             TxtSharePort.Text = currentSharePort.ToString(CultureInfo.InvariantCulture);
+            ChkShareAllowLan.IsChecked = currentAllowLan;
             CmbGroupName.Text = currentGroupName ?? string.Empty;
             _isInitializing = false;
 
@@ -221,6 +224,7 @@ namespace V2SubAuto.Views
                 SelectedFolderPath = string.Empty;
                 SelectedGroupName = string.Empty;
                 SelectedSharePort = port;
+                SelectedAllowLan = ChkShareAllowLan.IsChecked == true;
                 DialogResult = true;
                 Close();
                 return;
@@ -250,6 +254,7 @@ namespace V2SubAuto.Views
             SelectedFolderPath = folder;
             SelectedGroupName = group;
             SelectedSharePort = port;
+            SelectedAllowLan = ChkShareAllowLan.IsChecked == true;
             DialogResult = true;
             Close();
         }

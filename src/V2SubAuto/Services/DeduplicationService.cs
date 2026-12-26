@@ -78,6 +78,7 @@ namespace V2SubAuto.Services
                     && x.Port == y.Port
                     && x.VmessAlterId == y.VmessAlterId
                     && x.WgMtu == y.WgMtu
+                    && x.AllowInsecure == y.AllowInsecure
                     && EqTrimIgnoreCase(x.Address, y.Address)
                     && EqExact(x.Password, y.Password)
                     && EqExact(x.Username, y.Username)
@@ -99,6 +100,8 @@ namespace V2SubAuto.Services
                     && EqTrimIgnoreCase(x.StreamSecurity, y.StreamSecurity)
                     && EqTrimIgnoreCase(x.Flow, y.Flow)
                     && EqExact(x.SalamanderPass, y.SalamanderPass)
+                    && EqTrimIgnoreCase(x.Hysteria2Ports, y.Hysteria2Ports)
+                    && EqTrimIgnoreCase(x.Hysteria2HopInterval, y.Hysteria2HopInterval)
                     && EqTrimIgnoreCase(x.CongestionControl, y.CongestionControl)
                     && EqTrimIgnoreCase(x.Sni, y.Sni)
                     && EqTrimIgnoreCase(x.Alpn, y.Alpn)
@@ -106,6 +109,7 @@ namespace V2SubAuto.Services
                     && EqExact(x.PublicKey, y.PublicKey)
                     && EqExact(x.ShortId, y.ShortId)
                     && EqExact(x.SpiderX, y.SpiderX)
+                    && EqExact(x.CertificatePinSha256, y.CertificatePinSha256)
                     && EqExact(x.WgLocalAddress, y.WgLocalAddress)
                     && EqExact(x.WgReserved, y.WgReserved);
             }
@@ -117,6 +121,7 @@ namespace V2SubAuto.Services
                 hc.Add(n.Port);
                 hc.Add(n.VmessAlterId);
                 hc.Add(n.WgMtu);
+                hc.Add(n.AllowInsecure);
                 AddTrimIgnoreCase(ref hc, n.Address);
                 AddExact(ref hc, n.Password);
                 AddExact(ref hc, n.Username);
@@ -138,6 +143,8 @@ namespace V2SubAuto.Services
                 AddTrimIgnoreCase(ref hc, n.StreamSecurity);
                 AddTrimIgnoreCase(ref hc, n.Flow);
                 AddExact(ref hc, n.SalamanderPass);
+                AddTrimIgnoreCase(ref hc, n.Hysteria2Ports);
+                AddTrimIgnoreCase(ref hc, n.Hysteria2HopInterval);
                 AddTrimIgnoreCase(ref hc, n.CongestionControl);
                 AddTrimIgnoreCase(ref hc, n.Sni);
                 AddTrimIgnoreCase(ref hc, n.Alpn);
@@ -145,6 +152,7 @@ namespace V2SubAuto.Services
                 AddExact(ref hc, n.PublicKey);
                 AddExact(ref hc, n.ShortId);
                 AddExact(ref hc, n.SpiderX);
+                AddExact(ref hc, n.CertificatePinSha256);
                 AddExact(ref hc, n.WgLocalAddress);
                 AddExact(ref hc, n.WgReserved);
                 return hc.ToHashCode();

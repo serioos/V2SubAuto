@@ -1,29 +1,34 @@
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace V2SubAuto.Services
 {
     /// <summary>
-    /// Lightweight local & LAN HTTP/1.1 server built on TcpListener (no Windows UAC/URLACL needed)
+    /// Lightweight local &amp; optional LAN HTTP/1.1 server built on TcpListener (no Windows UAC/URLACL needed)
     /// serving surviving configs for V2RayN and other LAN devices.
-    /// Endpoints:
-    ///   GET /sub    -> Base64-encoded share URI list (standard V2RayN subscription format)
-    ///   GET /raw    -> Plain-text newline-separated share URI list
-    ///   GET /status -> JSON metadata (count, lastUpdatedUtc, subscriptionUrl, lanSubscriptionUrl)
+    /// Security defaults:
+    ///   - Binds to 127.0.0.1 (loopback) by default; optional LAN access binds only to the selected private RFC1918 IPv4 address (never 0.0.0.0).
+    ///   - Requires a high-entropy bearer/query access token on all endpoints (/sub, /raw, /status).
+    ///   - No wildcard CORS headers.
+    ///   - Bounded worker pool + bounded connection queue to cap memory and task concurrency under load.
     /// </summary>
     public sealed class LocalSubscriptionServer : IDisposable
     {
         private const int MaxHeaderBytes = 16384;
         private const int MaxConcurrentClients = 32;
+        private const int MaxQueuedClients = 64;
 
         private static readonly string[] VirtualAdapterKeywords =
         {
@@ -33,10 +38,10 @@ namespace V2SubAuto.Services
         };
 
         private readonly object _lifecycleLock = new();
-        private readonly SemaphoreSlim _clientGate = new(MaxConcurrentClients, MaxConcurrentClients);
-        private TcpListener? _listener;
+        private readonly List<TcpListener> _listeners = new();
+        private readonly List<Task> _backgroundTasks = new();
+        private Channel<TcpClient>? _clientQueue;
         private CancellationTokenSource? _cts;
-        private Task? _loopTask;
 
         private readonly object _lock = new();
         private byte[] _base64Bytes = Array.Empty<byte>();
@@ -44,6 +49,8 @@ namespace V2SubAuto.Services
         private int _configCount;
         private DateTime? _lastUpdatedUtc;
         private string _profileTitle = "V2SubAuto";
+        private string _accessToken = string.Empty;
+        private byte[] _accessTokenBytes = Array.Empty<byte>();
         private volatile bool _isRunning;
         private bool _networkSubscribed;
         private bool _disposed;
@@ -53,18 +60,36 @@ namespace V2SubAuto.Services
         public bool AllowLanAccess { get; private set; }
         public bool IsRunning => _isRunning;
         public string? LanIpAddress { get; private set; }
+        public string AccessToken
+        {
+            get { lock (_lock) return _accessToken; }
+        }
 
-        public string SubscriptionUrl => $"http://127.0.0.1:{Port}/sub";
-        public string RawUrl => $"http://127.0.0.1:{Port}/raw";
+        public string SubscriptionUrl => AppendToken($"http://127.0.0.1:{Port}/sub");
+        public string RawUrl => AppendToken($"http://127.0.0.1:{Port}/raw");
         public string? LanSubscriptionUrl => AllowLanAccess && !string.IsNullOrEmpty(LanIpAddress)
-            ? $"http://{LanIpAddress}:{Port}/sub"
+            ? AppendToken($"http://{LanIpAddress}:{Port}/sub")
             : null;
         public string? LanRawUrl => AllowLanAccess && !string.IsNullOrEmpty(LanIpAddress)
-            ? $"http://{LanIpAddress}:{Port}/raw"
+            ? AppendToken($"http://{LanIpAddress}:{Port}/raw")
+            : null;
+
+        public string DisplaySubscriptionUrl => $"http://127.0.0.1:{Port}/sub";
+        public string? DisplayLanSubscriptionUrl => AllowLanAccess && !string.IsNullOrEmpty(LanIpAddress)
+            ? $"http://{LanIpAddress}:{Port}/sub"
             : null;
 
         public event Action<string>? OnLog;
         public event Action? OnNetworkChanged;
+
+        private string AppendToken(string baseUrl)
+        {
+            string token;
+            lock (_lock) token = _accessToken;
+            return string.IsNullOrEmpty(token)
+                ? baseUrl
+                : $"{baseUrl}?token={Uri.EscapeDataString(token)}";
+        }
 
         public void SetProfileTitle(string? title)
         {
@@ -88,28 +113,69 @@ namespace V2SubAuto.Services
             }
         }
 
-        public bool Start(int port, bool allowLan = true)
+        public bool Start(int port, bool allowLan = false, string? accessToken = null)
         {
             lock (_lifecycleLock)
             {
                 StopInternal();
 
+                var effectiveToken = string.IsNullOrWhiteSpace(accessToken)
+                    ? SettingsService.GenerateAccessToken()
+                    : accessToken.Trim();
+
+                lock (_lock)
+                {
+                    _accessToken = effectiveToken;
+                    _accessTokenBytes = Encoding.UTF8.GetBytes(effectiveToken);
+                }
+
                 var detectedLanIp = allowLan ? DetectPreferredLanIpv4() : null;
-                TcpListener? listener = null;
+                var createdListeners = new List<TcpListener>(2);
                 try
                 {
-                    var bindAddress = allowLan ? IPAddress.Any : IPAddress.Loopback;
-                    listener = new TcpListener(bindAddress, port);
-                    listener.Start();
+                    // Always bind loopback so localhost clients work reliably
+                    var loopbackListener = new TcpListener(IPAddress.Loopback, port);
+                    loopbackListener.Start();
+                    createdListeners.Add(loopbackListener);
+
+                    string? boundLanIp = null;
+                    if (allowLan && !string.IsNullOrEmpty(detectedLanIp) &&
+                        IPAddress.TryParse(detectedLanIp, out var lanIp) &&
+                        IsPrivateLanIpv4(lanIp))
+                    {
+                        var lanListener = new TcpListener(lanIp, port);
+                        lanListener.Start();
+                        createdListeners.Add(lanListener);
+                        boundLanIp = lanIp.ToString();
+                    }
 
                     var cts = new CancellationTokenSource();
+                    var queue = Channel.CreateBounded<TcpClient>(new BoundedChannelOptions(MaxQueuedClients)
+                    {
+                        SingleWriter = false,
+                        SingleReader = false,
+                        FullMode = BoundedChannelFullMode.Wait
+                    });
+
                     Port = port;
                     AllowLanAccess = allowLan;
-                    LanIpAddress = detectedLanIp;
-                    _listener = listener;
+                    LanIpAddress = boundLanIp;
+                    _listeners.AddRange(createdListeners);
+                    _clientQueue = queue;
                     _cts = cts;
                     _isRunning = true;
-                    _loopTask = Task.Run(() => ListenLoopAsync(listener, cts.Token));
+
+                    // Fixed worker pool handles accepted connections without unbounded Task.Run growth
+                    for (int i = 0; i < MaxConcurrentClients; i++)
+                    {
+                        _backgroundTasks.Add(Task.Run(() => WorkerLoopAsync(queue.Reader, cts.Token), CancellationToken.None));
+                    }
+
+                    foreach (var listener in createdListeners)
+                    {
+                        var capturedListener = listener;
+                        _backgroundTasks.Add(Task.Run(() => ListenLoopAsync(capturedListener, queue.Writer, cts.Token), CancellationToken.None));
+                    }
 
                     if (allowLan && !_networkSubscribed)
                     {
@@ -119,21 +185,24 @@ namespace V2SubAuto.Services
 
                     if (allowLan)
                     {
-                        var lanText = !string.IsNullOrEmpty(LanSubscriptionUrl)
-                            ? $" and LAN at {LanSubscriptionUrl}"
-                            : " (bound to 0.0.0.0 for LAN access)";
-                        OnLog?.Invoke($"{ServerDisplayName} listening locally at {SubscriptionUrl}{lanText}");
+                        var lanText = !string.IsNullOrEmpty(DisplayLanSubscriptionUrl)
+                            ? $" and private LAN interface {DisplayLanSubscriptionUrl} (token required)"
+                            : " (no private RFC1918 LAN IP detected; listening on localhost only, token required)";
+                        OnLog?.Invoke($"{ServerDisplayName} listening locally at {DisplaySubscriptionUrl}{lanText}");
                     }
                     else
                     {
-                        OnLog?.Invoke($"{ServerDisplayName} listening at {SubscriptionUrl} (localhost only)");
+                        OnLog?.Invoke($"{ServerDisplayName} listening at {DisplaySubscriptionUrl} (localhost only, token required)");
                     }
 
                     return true;
                 }
                 catch (Exception ex)
                 {
-                    try { listener?.Stop(); } catch { }
+                    foreach (var l in createdListeners)
+                    {
+                        try { l.Stop(); } catch { }
+                    }
                     OnLog?.Invoke($"Failed to start {ServerDisplayName} on port {port}: {ex.Message}");
                     StopInternal();
                     return false;
@@ -152,7 +221,10 @@ namespace V2SubAuto.Services
         private void OnNetworkAddressChanged(object? sender, EventArgs e)
         {
             string? nextIp;
-            bool changed = false;
+            int currentPort;
+            string currentToken;
+            bool shouldRebind = false;
+
             lock (_lifecycleLock)
             {
                 if (_disposed || !_isRunning || !AllowLanAccess)
@@ -161,15 +233,24 @@ namespace V2SubAuto.Services
                 nextIp = DetectPreferredLanIpv4();
                 if (!string.Equals(LanIpAddress, nextIp, StringComparison.Ordinal))
                 {
-                    LanIpAddress = nextIp;
-                    changed = true;
+                    shouldRebind = true;
+                    currentPort = Port;
+                    lock (_lock) currentToken = _accessToken;
+                }
+                else
+                {
+                    return;
                 }
             }
 
-            if (changed)
+            if (shouldRebind)
             {
-                if (!string.IsNullOrEmpty(LanSubscriptionUrl))
-                    OnLog?.Invoke($"{ServerDisplayName} LAN IP updated: {LanSubscriptionUrl}");
+                // Rebind specifically to the new private LAN interface rather than 0.0.0.0
+                if (Start(currentPort, allowLan: true, accessToken: currentToken))
+                {
+                    if (!string.IsNullOrEmpty(DisplayLanSubscriptionUrl))
+                        OnLog?.Invoke($"{ServerDisplayName} private LAN IP updated: {DisplayLanSubscriptionUrl}");
+                }
                 OnNetworkChanged?.Invoke();
             }
         }
@@ -182,20 +263,42 @@ namespace V2SubAuto.Services
                 try { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; } catch { }
                 _networkSubscribed = false;
             }
+
             var cts = _cts;
-            var listener = _listener;
-            var loopTask = _loopTask;
+            var queue = _clientQueue;
+            var listeners = _listeners.ToList();
+            var tasks = _backgroundTasks.ToList();
+
             _cts = null;
-            _listener = null;
-            _loopTask = null;
+            _clientQueue = null;
+            _listeners.Clear();
+            _backgroundTasks.Clear();
 
             try { cts?.Cancel(); } catch { }
-            try { listener?.Stop(); } catch { }
-            try { loopTask?.Wait(500); } catch { }
+            try { queue?.Writer.TryComplete(); } catch { }
+
+            foreach (var listener in listeners)
+            {
+                try { listener.Stop(); } catch { }
+            }
+
+            if (queue != null)
+            {
+                while (queue.Reader.TryRead(out var pendingClient))
+                {
+                    try { pendingClient.Dispose(); } catch { }
+                }
+            }
+
+            if (tasks.Count > 0)
+            {
+                try { Task.WaitAll(tasks.ToArray(), 500); } catch { }
+            }
+
             try { cts?.Dispose(); } catch { }
         }
 
-        private async Task ListenLoopAsync(TcpListener listener, CancellationToken ct)
+        private static async Task ListenLoopAsync(TcpListener listener, ChannelWriter<TcpClient> writer, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
@@ -209,31 +312,49 @@ namespace V2SubAuto.Services
                     break;
                 }
 
-                // Always start with CancellationToken.None so HandleClientAsync always disposes client
-                _ = Task.Run(() => HandleClientAsync(client, ct), CancellationToken.None);
+                // Enforce strict backpressure at the accept boundary: if the bounded queue is full,
+                // immediately close/dispose the client rather than queuing unbounded tasks.
+                if (!writer.TryWrite(client))
+                {
+                    try { client.Dispose(); } catch { }
+                }
+            }
+        }
+
+        private async Task WorkerLoopAsync(ChannelReader<TcpClient> reader, CancellationToken serverCt)
+        {
+            try
+            {
+                await foreach (var client in reader.ReadAllAsync(serverCt).ConfigureAwait(false))
+                {
+                    await HandleClientAsync(client, serverCt).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Server shutting down
+            }
+            catch
+            {
+                // Ignore unexpected channel termination during shutdown
             }
         }
 
         private async Task HandleClientAsync(TcpClient client, CancellationToken serverCt)
         {
-            bool acquired = false;
             using (client)
             {
                 try
                 {
-                    acquired = await _clientGate.WaitAsync(TimeSpan.FromSeconds(2), serverCt).ConfigureAwait(false);
-                    if (!acquired)
-                        return;
-
                     await using var stream = client.GetStream();
 
                     using var readCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
                     readCts.CancelAfter(TimeSpan.FromSeconds(5));
-                    var requestLine = await ReadRequestLineAsync(stream, readCts.Token).ConfigureAwait(false);
-                    if (string.IsNullOrWhiteSpace(requestLine))
+                    var request = await ReadHttpRequestHeadAsync(stream, readCts.Token).ConfigureAwait(false);
+                    if (request == null || string.IsNullOrWhiteSpace(request.Value.RequestLine))
                         return;
 
-                    var parts = requestLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    var parts = request.Value.RequestLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                     if (parts.Length < 2)
                         return;
 
@@ -241,16 +362,26 @@ namespace V2SubAuto.Services
                     var rawTarget = parts[1];
 
                     string pathPart;
+                    string queryPart = string.Empty;
                     if ((rawTarget.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                          rawTarget.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
                         Uri.TryCreate(rawTarget, UriKind.Absolute, out var absUri))
                     {
                         pathPart = absUri.AbsolutePath;
+                        queryPart = absUri.Query;
                     }
                     else
                     {
                         var qIdx = rawTarget.IndexOf('?');
-                        pathPart = qIdx >= 0 ? rawTarget[..qIdx] : rawTarget;
+                        if (qIdx >= 0)
+                        {
+                            pathPart = rawTarget[..qIdx];
+                            queryPart = rawTarget[qIdx..];
+                        }
+                        else
+                        {
+                            pathPart = rawTarget;
+                        }
                     }
 
                     var path = pathPart.TrimEnd('/').ToLowerInvariant();
@@ -258,28 +389,29 @@ namespace V2SubAuto.Services
                     using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
                     writeCts.CancelAfter(TimeSpan.FromSeconds(15));
 
-                    if (method == "OPTIONS")
-                    {
-                        var optionsHeader =
-                            "HTTP/1.1 204 No Content\r\n" +
-                            "Access-Control-Allow-Origin: *\r\n" +
-                            "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
-                            "Connection: close\r\n\r\n";
-                        var optBytes = Encoding.ASCII.GetBytes(optionsHeader);
-                        await stream.WriteAsync(optBytes, writeCts.Token).ConfigureAwait(false);
-                        await stream.FlushAsync(writeCts.Token).ConfigureAwait(false);
-                        return;
-                    }
-
                     if (method != "GET" && method != "HEAD")
                     {
                         var notAllowed =
                             "HTTP/1.1 405 Method Not Allowed\r\n" +
-                            "Allow: GET, HEAD, OPTIONS\r\n" +
+                            "Allow: GET, HEAD\r\n" +
                             "Content-Length: 0\r\n" +
                             "Connection: close\r\n\r\n";
                         var naBytes = Encoding.ASCII.GetBytes(notAllowed);
                         await stream.WriteAsync(naBytes, writeCts.Token).ConfigureAwait(false);
+                        await stream.FlushAsync(writeCts.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (!IsAuthorized(request.Value.AuthorizationHeader, queryPart))
+                    {
+                        var unauthorized =
+                            "HTTP/1.1 401 Unauthorized\r\n" +
+                            "WWW-Authenticate: Bearer realm=\"V2SubAuto\"\r\n" +
+                            "Cache-Control: no-store\r\n" +
+                            "Content-Length: 0\r\n" +
+                            "Connection: close\r\n\r\n";
+                        var unauthBytes = Encoding.ASCII.GetBytes(unauthorized);
+                        await stream.WriteAsync(unauthBytes, writeCts.Token).ConfigureAwait(false);
                         await stream.FlushAsync(writeCts.Token).ConfigureAwait(false);
                         return;
                     }
@@ -313,8 +445,8 @@ namespace V2SubAuto.Services
                             count,
                             lastUpdatedUtc,
                             allowLanAccess = AllowLanAccess,
-                            subscriptionUrl = SubscriptionUrl,
-                            lanSubscriptionUrl = LanSubscriptionUrl
+                            subscriptionUrl = DisplaySubscriptionUrl,
+                            lanSubscriptionUrl = DisplayLanSubscriptionUrl
                         });
                         bodyBytes = Encoding.UTF8.GetBytes(statusJson);
                     }
@@ -343,8 +475,8 @@ namespace V2SubAuto.Services
                         $"Content-Type: {contentType}\r\n" +
                         $"Content-Length: {bodyBytes.Length}\r\n" +
                         $"Profile-Title: {profileTitle}\r\n" +
-                        "Cache-Control: no-cache\r\n" +
-                        "Access-Control-Allow-Origin: *\r\n" +
+                        "Cache-Control: no-store\r\n" +
+                        "X-Content-Type-Options: nosniff\r\n" +
                         "Connection: close\r\n\r\n";
 
                     var headerBytes = Encoding.ASCII.GetBytes(headerText);
@@ -359,14 +491,61 @@ namespace V2SubAuto.Services
                 {
                     // Ignore transient client disconnect / malformed request / server shutdown
                 }
-                finally
+            }
+        }
+
+        private bool IsAuthorized(string? authorizationHeader, string queryPart)
+        {
+            byte[] expectedBytes;
+            lock (_lock)
+            {
+                expectedBytes = _accessTokenBytes;
+            }
+
+            if (expectedBytes.Length == 0)
+                return false;
+
+            if (!string.IsNullOrWhiteSpace(authorizationHeader))
+            {
+                var trimmed = authorizationHeader.Trim();
+                const string bearerPrefix = "Bearer ";
+                if (trimmed.StartsWith(bearerPrefix, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (acquired)
+                    var provided = trimmed.Substring(bearerPrefix.Length).Trim();
+                    if (FixedTimeTokenEquals(provided, expectedBytes))
+                        return true;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(queryPart))
+            {
+                var q = queryPart.TrimStart('?');
+                foreach (var pair in q.Split('&', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var kv = pair.Split('=', 2);
+                    if (kv.Length == 2 && string.Equals(kv[0], "token", StringComparison.OrdinalIgnoreCase))
                     {
-                        try { _clientGate.Release(); } catch (ObjectDisposedException) { }
+                        string provided;
+                        try { provided = Uri.UnescapeDataString(kv[1]); }
+                        catch { provided = kv[1]; }
+
+                        if (FixedTimeTokenEquals(provided, expectedBytes))
+                            return true;
                     }
                 }
             }
+
+            return false;
+        }
+
+        private static bool FixedTimeTokenEquals(string provided, byte[] expectedBytes)
+        {
+            if (string.IsNullOrEmpty(provided))
+                return false;
+
+            var providedBytes = Encoding.UTF8.GetBytes(provided);
+            return providedBytes.Length == expectedBytes.Length &&
+                   CryptographicOperations.FixedTimeEquals(providedBytes, expectedBytes);
         }
 
         private static string SanitizeHeaderTitle(string? title)
@@ -383,7 +562,7 @@ namespace V2SubAuto.Services
             return "base64:" + Convert.ToBase64String(Encoding.UTF8.GetBytes(trimmed));
         }
 
-        private static async Task<string?> ReadRequestLineAsync(NetworkStream stream, CancellationToken ct)
+        private static async Task<(string RequestLine, string? AuthorizationHeader)?> ReadHttpRequestHeadAsync(NetworkStream stream, CancellationToken ct)
         {
             var buffer = ArrayPool<byte>.Shared.Rent(MaxHeaderBytes);
             try
@@ -396,14 +575,14 @@ namespace V2SubAuto.Services
                     if (n <= 0) break;
                     totalRead += n;
 
-                    if (TryExtractRequestLine(buffer, totalRead, requireHeaderEnd: true, out var requestLine))
+                    if (TryExtractRequestHead(buffer, totalRead, requireHeaderEnd: true, out var head))
                     {
-                        return requestLine;
+                        return head;
                     }
                 }
 
-                return TryExtractRequestLine(buffer, totalRead, requireHeaderEnd: false, out var fallbackLine)
-                    ? fallbackLine
+                return TryExtractRequestHead(buffer, totalRead, requireHeaderEnd: false, out var fallbackHead)
+                    ? fallbackHead
                     : null;
             }
             finally
@@ -412,27 +591,35 @@ namespace V2SubAuto.Services
             }
         }
 
-        private static bool TryExtractRequestLine(byte[] buffer, int totalRead, bool requireHeaderEnd, out string? requestLine)
+        private static bool TryExtractRequestHead(byte[] buffer, int totalRead, bool requireHeaderEnd, out (string RequestLine, string? AuthorizationHeader) head)
         {
-            requestLine = null;
+            head = default;
             if (totalRead <= 0) return false;
 
             var span = buffer.AsSpan(0, totalRead);
-            if (requireHeaderEnd)
-            {
-                if (span.IndexOf("\r\n\r\n"u8) < 0)
-                    return false;
+            int headerEndIdx = span.IndexOf("\r\n\r\n"u8);
+            if (requireHeaderEnd && headerEndIdx < 0)
+                return false;
 
-                int firstCrLf = span.IndexOf("\r\n"u8);
-                requestLine = firstCrLf >= 0
-                    ? Encoding.ASCII.GetString(span[..firstCrLf])
-                    : Encoding.ASCII.GetString(span);
-                return true;
+            var headerSpan = headerEndIdx >= 0 ? span[..headerEndIdx] : span;
+            var headerText = Encoding.ASCII.GetString(headerSpan);
+            var lines = headerText.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+            if (lines.Length == 0 || string.IsNullOrWhiteSpace(lines[0]))
+                return false;
+
+            string requestLine = lines[0].TrimEnd('\r');
+            string? authHeader = null;
+            for (int i = 1; i < lines.Length; i++)
+            {
+                var line = lines[i];
+                if (line.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase))
+                {
+                    authHeader = line.Substring("Authorization:".Length).Trim();
+                    break;
+                }
             }
 
-            int lineEnd = span.IndexOf((byte)'\n');
-            var lineSpan = lineEnd >= 0 ? span[..lineEnd] : span;
-            requestLine = Encoding.ASCII.GetString(lineSpan).TrimEnd('\r');
+            head = (requestLine, authHeader);
             return true;
         }
 
@@ -473,27 +660,17 @@ namespace V2SubAuto.Services
                     if (ip != null)
                         return ip.ToString();
                 }
-
-                // Priority 3: Any active adapter with a non-link-local IPv4
-                foreach (var nic in interfaces)
-                {
-                    var ip = nic.GetIPProperties().UnicastAddresses
-                        .Select(u => u.Address)
-                        .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && !IsLinkLocalIpv4(a));
-                    if (ip != null)
-                        return ip.ToString();
-                }
             }
             catch
             {
-                // Fall back to UDP route probe
+                // Fall back to UDP route probe restricted to RFC1918 private addresses
             }
 
             try
             {
                 using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
                 socket.Connect("8.8.8.8", 65530);
-                if (socket.LocalEndPoint is IPEndPoint ep && !IPAddress.IsLoopback(ep.Address))
+                if (socket.LocalEndPoint is IPEndPoint ep && IsPrivateLanIpv4(ep.Address))
                     return ep.Address.ToString();
             }
             catch { }
@@ -516,13 +693,6 @@ namespace V2SubAuto.Services
                 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31);
         }
 
-        private static bool IsLinkLocalIpv4(IPAddress ip)
-        {
-            if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
-            var b = ip.GetAddressBytes();
-            return b[0] == 169 && b[1] == 254;
-        }
-
         public void Dispose()
         {
             lock (_lifecycleLock)
@@ -530,7 +700,6 @@ namespace V2SubAuto.Services
                 if (_disposed) return;
                 _disposed = true;
                 StopInternal();
-                try { _clientGate.Dispose(); } catch { }
             }
         }
     }

@@ -155,7 +155,10 @@ namespace V2SubAuto.Views
             }
             else
             {
-                TxtShareUrl.Text = _shareService.ShareUrl;
+                var scopeLabel = _shareService.AllowLanAccess && !string.IsNullOrEmpty(_shareService.LanIpAddress)
+                    ? "LAN · token required"
+                    : "localhost · token required";
+                TxtShareUrl.Text = $"{_shareService.DisplayShareUrl} ({scopeLabel})";
                 TxtShareUrl.Foreground = BrushShareActive;
                 BtnCopyShareUrl.IsEnabled = true;
 
@@ -182,21 +185,21 @@ namespace V2SubAuto.Views
             }
             else if (!_localServer.AllowLanAccess)
             {
-                TxtLanSubUrl.Text = "Disabled (enable in Settings)";
-                TxtLanSubUrl.Foreground = BrushLanMuted;
-                BtnCopyLanUrl.IsEnabled = false;
+                TxtLanSubUrl.Text = $"{_localServer.DisplaySubscriptionUrl} (localhost · token required)";
+                TxtLanSubUrl.Foreground = BrushLanActive;
+                BtnCopyLanUrl.IsEnabled = true;
             }
-            else if (!string.IsNullOrEmpty(_localServer.LanSubscriptionUrl))
+            else if (!string.IsNullOrEmpty(_localServer.DisplayLanSubscriptionUrl))
             {
-                TxtLanSubUrl.Text = _localServer.LanSubscriptionUrl;
+                TxtLanSubUrl.Text = $"{_localServer.DisplayLanSubscriptionUrl} (LAN · token required)";
                 TxtLanSubUrl.Foreground = BrushLanActive;
                 BtnCopyLanUrl.IsEnabled = true;
             }
             else
             {
-                TxtLanSubUrl.Text = $"Listening on 0.0.0.0:{_localServer.Port} (no LAN IP detected)";
+                TxtLanSubUrl.Text = $"{_localServer.DisplaySubscriptionUrl} (no private LAN IP; localhost only)";
                 TxtLanSubUrl.Foreground = BrushLanMuted;
-                BtnCopyLanUrl.IsEnabled = false;
+                BtnCopyLanUrl.IsEnabled = true;
             }
         }
 
@@ -500,7 +503,7 @@ namespace V2SubAuto.Views
             try
             {
                 Clipboard.SetText(_shareService.ShareUrl);
-                AppendLog($"[{DateTime.Now:HH:mm:ss}] Copied Share URL: {_shareService.ShareUrl}");
+                AppendLog($"[{DateTime.Now:HH:mm:ss}] Copied Share URL (with access token): {_shareService.DisplayShareUrl}");
             }
             catch { }
         }
@@ -511,7 +514,8 @@ namespace V2SubAuto.Views
                 _settings.V2RayNConfigFolder,
                 _settings.V2RayNSubscriptionGroup,
                 _settings.ShareServerPort,
-                _settings.LocalServerPort)
+                _settings.LocalServerPort,
+                _settings.ShareAllowLanAccess)
             {
                 Owner = this
             };
@@ -520,31 +524,44 @@ namespace V2SubAuto.Views
                 return;
 
             int oldSharePort = _settings.ShareServerPort;
+            bool oldShareAllowLan = _settings.ShareAllowLanAccess;
             bool wasShareRunning = _shareService.IsRunning;
 
             _settings.V2RayNConfigFolder = dialog.SelectedFolderPath;
             _settings.V2RayNSubscriptionGroup = dialog.SelectedGroupName;
             _settings.ShareServerPort = dialog.SelectedSharePort;
+            _settings.ShareAllowLanAccess = dialog.SelectedAllowLan;
 
             bool started = _shareService.ApplyConfiguration(
                 _settings.V2RayNConfigFolder,
                 _settings.V2RayNSubscriptionGroup,
-                _settings.ShareServerPort);
+                _settings.ShareServerPort,
+                _settings.ShareAllowLanAccess,
+                _settings.ShareServerAccessToken);
 
             if (!started)
             {
                 LogWarning($"Could not bind Share URL server to port {_settings.ShareServerPort}.");
-                if (wasShareRunning && oldSharePort != _settings.ShareServerPort)
+                bool portOrLanChanged = oldSharePort != _settings.ShareServerPort || oldShareAllowLan != _settings.ShareAllowLanAccess;
+                if (portOrLanChanged)
                 {
+                    // Always revert failed port/LAN settings so an unusable port is never persisted,
+                    // even when the server was previously stopped.
                     _settings.ShareServerPort = oldSharePort;
-                    _shareService.ApplyConfiguration(
-                        _settings.V2RayNConfigFolder,
-                        _settings.V2RayNSubscriptionGroup,
-                        oldSharePort);
+                    _settings.ShareAllowLanAccess = oldShareAllowLan;
+                    if (wasShareRunning)
+                    {
+                        _shareService.ApplyConfiguration(
+                            _settings.V2RayNConfigFolder,
+                            _settings.V2RayNSubscriptionGroup,
+                            oldSharePort,
+                            oldShareAllowLan,
+                            _settings.ShareServerAccessToken);
+                    }
                 }
 
                 MessageBox.Show(
-                    $"Share URL server could not bind to port {dialog.SelectedSharePort}. Reverted to previous working port if available.",
+                    $"Share URL server could not bind to port {dialog.SelectedSharePort}. Previous port setting was preserved.",
                     "V2SubAuto",
                     MessageBoxButton.OK,
                     MessageBoxImage.Warning);
@@ -556,11 +573,13 @@ namespace V2SubAuto.Views
 
         private void BtnCopyLanUrl_Click(object sender, RoutedEventArgs e)
         {
-            if (string.IsNullOrEmpty(_localServer.LanSubscriptionUrl)) return;
+            if (!_localServer.IsRunning) return;
+            var urlToCopy = _localServer.LanSubscriptionUrl ?? _localServer.SubscriptionUrl;
+            var displayUrl = _localServer.DisplayLanSubscriptionUrl ?? _localServer.DisplaySubscriptionUrl;
             try
             {
-                Clipboard.SetText(_localServer.LanSubscriptionUrl);
-                AppendLog($"[{DateTime.Now:HH:mm:ss}] Copied LAN subscription URL: {_localServer.LanSubscriptionUrl}");
+                Clipboard.SetText(urlToCopy);
+                AppendLog($"[{DateTime.Now:HH:mm:ss}] Copied subscription URL (with access token): {displayUrl}");
             }
             catch { }
         }
@@ -922,20 +941,24 @@ namespace V2SubAuto.Views
                 bool portWarning = false;
                 if (oldPort != _settings.LocalServerPort || oldAllowLan != _settings.AllowLanAccess || !wasServerRunning)
                 {
-                    bool started = _localServer.Start(_settings.LocalServerPort, _settings.AllowLanAccess);
+                    bool started = _localServer.Start(_settings.LocalServerPort, _settings.AllowLanAccess, _settings.LocalServerAccessToken);
                     if (!started)
                     {
                         portWarning = true;
                         LogWarning($"Could not bind subscription server to port {_settings.LocalServerPort}.");
 
-                        // Revert port/LAN settings so a failed port is not persisted
-                        if (wasServerRunning && (oldPort != _settings.LocalServerPort || oldAllowLan != _settings.AllowLanAccess))
+                        // Always revert failed port/LAN settings so an unusable port is not persisted,
+                        // even when the server was already stopped.
+                        if (oldPort != _settings.LocalServerPort || oldAllowLan != _settings.AllowLanAccess)
                         {
                             _settings.LocalServerPort = oldPort;
                             _settings.AllowLanAccess = oldAllowLan;
                             TxtLocalPort.Text = oldPort.ToString(CultureInfo.InvariantCulture);
                             ChkAllowLan.IsChecked = oldAllowLan;
-                            _localServer.Start(oldPort, oldAllowLan);
+                            if (wasServerRunning)
+                            {
+                                _localServer.Start(oldPort, oldAllowLan, _settings.LocalServerAccessToken);
+                            }
                         }
                     }
                     UpdateSubscriptionUrlDisplay();
@@ -943,9 +966,10 @@ namespace V2SubAuto.Views
 
                 _settingsService.Save(_settings);
 
-                if (!AutoStartupService.Apply(_settings.AutoStartWithWindows))
+                if (!AutoStartupService.Apply(_settings.AutoStartWithWindows, out var autoStartErr))
                 {
-                    LogWarning("Could not update Windows auto-startup registry entry.");
+                    var detail = string.IsNullOrWhiteSpace(autoStartErr) ? string.Empty : $" ({autoStartErr})";
+                    LogWarning($"Could not update Windows auto-startup registry entry{detail}.");
                 }
 
                 _orchestrator.UpdateSettings(_settings);
@@ -998,8 +1022,8 @@ namespace V2SubAuto.Views
                     : TxtSingboxPath.Text.Trim();
                 var useSystemProxy = ChkUseSystemProxy.IsChecked == true;
 
-                var xrayPath = _settingsService.ResolvePath(configuredXray);
-                var sbPath = _settingsService.ResolvePath(configuredSb);
+                var xrayPath = _settingsService.ResolveWritableCorePath(configuredXray);
+                var sbPath = _settingsService.ResolveWritableCorePath(configuredSb);
 
                 var (xrayOk, sbOk) = await CoreDownloaderService.DownloadLatestCoresAsync(
                     xrayPath, sbPath, msg => AppendLog($"[{DateTime.Now:HH:mm:ss}] {msg}"), _exitCts.Token, useSystemProxy);

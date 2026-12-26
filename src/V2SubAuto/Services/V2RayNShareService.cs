@@ -6,7 +6,7 @@ namespace V2SubAuto.Services
 {
     /// <summary>
     /// Dedicated Share URL service that hosts all configs from a selected V2RayN subscription group
-    /// over LAN (independent of V2SubAuto's existing LAN URL server) and automatically refreshes
+    /// (independent of V2SubAuto's existing subscription server) and automatically refreshes
     /// whenever V2RayN's guiNDB.db or guiNConfig.json changes.
     /// </summary>
     public sealed class V2RayNShareService : IDisposable
@@ -25,6 +25,8 @@ namespace V2SubAuto.Services
         private string _folderPath = string.Empty;
         private string _groupName = string.Empty;
         private int _port = 18081;
+        private bool _allowLan;
+        private string _accessToken = string.Empty;
         private string _lastRawContent = string.Empty;
         private string _lastFileStamp = string.Empty;
         private int _sharedConfigCount;
@@ -34,6 +36,7 @@ namespace V2SubAuto.Services
         private bool _disposed;
 
         public int Port => _server.IsRunning ? _server.Port : _port;
+        public bool AllowLanAccess => _server.IsRunning ? _server.AllowLanAccess : _allowLan;
         public bool IsRunning => _server.IsRunning;
         public string? LanIpAddress => _server.LanIpAddress;
         public string FolderPath { get { lock (_syncLock) return _folderPath; } }
@@ -55,10 +58,12 @@ namespace V2SubAuto.Services
         }
 
         /// <summary>
-        /// LAN-accessible Share URL when a LAN IP is detected, falling back to loopback if none is available.
+        /// LAN-accessible Share URL when LAN access is explicitly enabled and a private LAN IP is bound,
+        /// otherwise loopback-only Share URL (including access token).
         /// </summary>
         public string ShareUrl => _server.LanSubscriptionUrl ?? _server.SubscriptionUrl;
         public string LocalShareUrl => _server.SubscriptionUrl;
+        public string DisplayShareUrl => _server.DisplayLanSubscriptionUrl ?? _server.DisplaySubscriptionUrl;
 
         public event Action<string>? OnLog;
         public event Action? OnStatusChanged;
@@ -74,7 +79,7 @@ namespace V2SubAuto.Services
             _server.OnNetworkChanged += () => OnStatusChanged?.Invoke();
         }
 
-        public bool ApplyConfiguration(string? folderPath, string? groupName, int port)
+        public bool ApplyConfiguration(string? folderPath, string? groupName, int port, bool allowLan = false, string? accessToken = null)
         {
             bool serverOk;
             lock (_syncLock)
@@ -84,6 +89,16 @@ namespace V2SubAuto.Services
                 _folderPath = (folderPath ?? string.Empty).Trim();
                 _groupName = (groupName ?? string.Empty).Trim();
                 _port = port;
+                _allowLan = allowLan;
+                if (!string.IsNullOrWhiteSpace(accessToken))
+                {
+                    _accessToken = accessToken.Trim();
+                }
+                else if (string.IsNullOrWhiteSpace(_accessToken))
+                {
+                    _accessToken = SettingsService.GenerateAccessToken();
+                }
+
                 _lastRawContent = string.Empty;
                 _lastFileStamp = string.Empty;
 
@@ -96,8 +111,11 @@ namespace V2SubAuto.Services
                 }
                 else
                 {
-                    bool needRestart = !_server.IsRunning || _server.Port != port || !_server.AllowLanAccess;
-                    serverOk = needRestart ? _server.Start(port, allowLan: true) : true;
+                    bool needRestart = !_server.IsRunning
+                        || _server.Port != port
+                        || _server.AllowLanAccess != allowLan
+                        || !string.Equals(_server.AccessToken, _accessToken, StringComparison.Ordinal);
+                    serverOk = needRestart ? _server.Start(port, allowLan, _accessToken) : true;
                     SetupWatcherLocked();
                 }
             }
@@ -193,7 +211,7 @@ namespace V2SubAuto.Services
                     var skippedNote = result.SkippedCount > 0
                         ? $" ({result.SkippedCount} non-shareable/custom entry skipped)"
                         : string.Empty;
-                    OnLog?.Invoke($"[{DateTime.Now:HH:mm:ss}] Share URL refreshed: sharing {result.ConfigCount} config(s) from V2RayN group '{result.ResolvedGroupName}' at {ShareUrl}{skippedNote}");
+                    OnLog?.Invoke($"[{DateTime.Now:HH:mm:ss}] Share URL refreshed: sharing {result.ConfigCount} config(s) from V2RayN group '{result.ResolvedGroupName}' at {DisplayShareUrl}{skippedNote}");
                 }
 
                 OnStatusChanged?.Invoke();

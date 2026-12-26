@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -10,18 +11,52 @@ using V2SubAuto.Models;
 
 namespace V2SubAuto.Services
 {
+    public enum UriParseFailureReason
+    {
+        None,
+        UnsupportedScheme,
+        InvalidUri,
+        InvalidEndpoint,
+        MalformedPayload
+    }
+
+    public sealed record SubscriptionParseResult(
+        List<ProxyNode> Nodes,
+        int UnsupportedSchemeCount,
+        int InvalidUriCount,
+        int InvalidEndpointCount,
+        int MalformedPayloadCount,
+        List<string> SampleDiagnostics)
+    {
+        public int TotalSkippedCount =>
+            UnsupportedSchemeCount + InvalidUriCount + InvalidEndpointCount + MalformedPayloadCount;
+    }
+
     public static class NodeParser
     {
+        private const int MaxDiagnosticSamples = 5;
+
         private static readonly JsonSerializerOptions RelaxedJsonOptions = new()
         {
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         };
 
         public static List<ProxyNode> ParseSubscriptionContent(string rawText, string sourceName)
+            => ParseSubscriptionContentWithDiagnostics(rawText, sourceName).Nodes;
+
+        public static SubscriptionParseResult ParseSubscriptionContentWithDiagnostics(string rawText, string sourceName)
         {
             var results = new List<ProxyNode>();
+            var samples = new List<string>();
+            int unsupportedSchemeCount = 0;
+            int invalidUriCount = 0;
+            int invalidEndpointCount = 0;
+            int malformedPayloadCount = 0;
+
             if (string.IsNullOrWhiteSpace(rawText))
-                return results;
+            {
+                return new SubscriptionParseResult(results, 0, 0, 0, 0, samples);
+            }
 
             var trimmed = rawText.TrimStart('\uFEFF').Trim();
             string decoded = trimmed;
@@ -36,51 +71,145 @@ namespace V2SubAuto.Services
                 }
             }
 
-            var lines = decoded.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (var rawLine in lines)
+            using var reader = new StringReader(decoded);
+            int lineNumber = 0;
+            string? rawLine;
+            while ((rawLine = reader.ReadLine()) != null)
             {
+                lineNumber++;
                 var line = rawLine.TrimStart('\uFEFF').Trim();
                 if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
                     continue;
 
-                var node = ParseSingleUri(line, sourceName);
-                if (node != null && !string.IsNullOrWhiteSpace(node.Address) && node.Port > 0 && node.Port <= 65535)
+                var (node, reason, schemeHint) = ParseSingleUriDetailed(line, sourceName);
+                if (node != null)
                 {
-                    results.Add(node);
+                    if (!string.IsNullOrWhiteSpace(node.Address) && node.Port > 0 && node.Port <= 65535)
+                    {
+                        results.Add(node);
+                    }
+                    else
+                    {
+                        invalidEndpointCount++;
+                        if (samples.Count < MaxDiagnosticSamples)
+                            samples.Add($"line {lineNumber}: invalid host/port ({schemeHint})");
+                    }
+                }
+                else
+                {
+                    switch (reason)
+                    {
+                        case UriParseFailureReason.UnsupportedScheme:
+                            unsupportedSchemeCount++;
+                            if (samples.Count < MaxDiagnosticSamples)
+                                samples.Add($"line {lineNumber}: unsupported scheme '{schemeHint}'");
+                            break;
+                        case UriParseFailureReason.InvalidEndpoint:
+                            invalidEndpointCount++;
+                            if (samples.Count < MaxDiagnosticSamples)
+                                samples.Add($"line {lineNumber}: invalid host/port ({schemeHint})");
+                            break;
+                        case UriParseFailureReason.MalformedPayload:
+                            malformedPayloadCount++;
+                            if (samples.Count < MaxDiagnosticSamples)
+                                samples.Add($"line {lineNumber}: malformed payload ({schemeHint})");
+                            break;
+                        default:
+                            invalidUriCount++;
+                            if (samples.Count < MaxDiagnosticSamples)
+                                samples.Add($"line {lineNumber}: invalid URI ({schemeHint})");
+                            break;
+                    }
                 }
             }
 
-            return results;
+            return new SubscriptionParseResult(
+                results,
+                unsupportedSchemeCount,
+                invalidUriCount,
+                invalidEndpointCount,
+                malformedPayloadCount,
+                samples);
         }
 
         public static ProxyNode? ParseSingleUri(string uri, string sourceName = "")
+            => ParseSingleUriDetailed(uri, sourceName).Node;
+
+        private static (ProxyNode? Node, UriParseFailureReason Reason, string SchemeHint) ParseSingleUriDetailed(string uri, string sourceName)
         {
+            var schemeHint = ExtractSafeSchemeHint(uri);
             try
             {
                 if (uri.StartsWith("vmess://", StringComparison.OrdinalIgnoreCase))
-                    return ParseVmess(uri, sourceName);
+                {
+                    var node = ParseVmess(uri, sourceName);
+                    return node != null ? (node, UriParseFailureReason.None, "vmess") : (null, UriParseFailureReason.MalformedPayload, "vmess");
+                }
                 if (uri.StartsWith("vless://", StringComparison.OrdinalIgnoreCase))
-                    return ParseVless(uri, sourceName);
+                {
+                    var node = ParseVless(uri, sourceName);
+                    return node != null ? (node, UriParseFailureReason.None, "vless") : (null, UriParseFailureReason.InvalidUri, "vless");
+                }
                 if (uri.StartsWith("trojan://", StringComparison.OrdinalIgnoreCase))
-                    return ParseTrojan(uri, sourceName);
+                {
+                    var node = ParseTrojan(uri, sourceName);
+                    return node != null ? (node, UriParseFailureReason.None, "trojan") : (null, UriParseFailureReason.InvalidUri, "trojan");
+                }
                 if (uri.StartsWith("ss://", StringComparison.OrdinalIgnoreCase))
-                    return ParseShadowsocks(uri, sourceName);
+                {
+                    var node = ParseShadowsocks(uri, sourceName);
+                    return node != null ? (node, UriParseFailureReason.None, "ss") : (null, UriParseFailureReason.MalformedPayload, "ss");
+                }
                 if (uri.StartsWith("hysteria2://", StringComparison.OrdinalIgnoreCase) ||
                     uri.StartsWith("hy2://", StringComparison.OrdinalIgnoreCase))
-                    return ParseHysteria2(uri, sourceName);
+                {
+                    var node = ParseHysteria2(uri, sourceName);
+                    return node != null ? (node, UriParseFailureReason.None, "hysteria2") : (null, UriParseFailureReason.InvalidUri, "hysteria2");
+                }
                 if (uri.StartsWith("tuic://", StringComparison.OrdinalIgnoreCase))
-                    return ParseTuic(uri, sourceName);
+                {
+                    var node = ParseTuic(uri, sourceName);
+                    return node != null ? (node, UriParseFailureReason.None, "tuic") : (null, UriParseFailureReason.InvalidUri, "tuic");
+                }
                 if (uri.StartsWith("socks://", StringComparison.OrdinalIgnoreCase))
-                    return ParseSocks(uri, sourceName);
+                {
+                    var node = ParseSocks(uri, sourceName);
+                    return node != null ? (node, UriParseFailureReason.None, "socks") : (null, UriParseFailureReason.InvalidUri, "socks");
+                }
                 if (uri.StartsWith("wireguard://", StringComparison.OrdinalIgnoreCase))
-                    return ParseWireGuard(uri, sourceName);
+                {
+                    var node = ParseWireGuard(uri, sourceName);
+                    return node != null ? (node, UriParseFailureReason.None, "wireguard") : (null, UriParseFailureReason.InvalidUri, "wireguard");
+                }
+                if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                {
+                    var node = ParseHttpProxy(uri, sourceName);
+                    return node != null ? (node, UriParseFailureReason.None, "http") : (null, UriParseFailureReason.InvalidUri, "http");
+                }
+                if (uri.StartsWith("anytls://", StringComparison.OrdinalIgnoreCase))
+                {
+                    var node = ParseAnyTls(uri, sourceName);
+                    return node != null ? (node, UriParseFailureReason.None, "anytls") : (null, UriParseFailureReason.InvalidUri, "anytls");
+                }
+
+                return (null, UriParseFailureReason.UnsupportedScheme, schemeHint);
             }
             catch
             {
-                // Skip malformed URI
+                return (null, UriParseFailureReason.MalformedPayload, schemeHint);
             }
+        }
 
-            return null;
+        private static string ExtractSafeSchemeHint(string line)
+        {
+            int idx = line.IndexOf("://", StringComparison.Ordinal);
+            if (idx > 0 && idx <= 20)
+            {
+                var scheme = line[..idx].Trim().ToLowerInvariant();
+                if (scheme.All(c => char.IsLetterOrDigit(c) || c == '+' || c == '-' || c == '.'))
+                    return scheme;
+            }
+            return "unknown";
         }
 
         private static ProxyNode? ParseVmess(string rawUri, string sourceName)
@@ -330,6 +459,10 @@ namespace V2SubAuto.Services
                 ? GetQuery(query, "obfs-password", string.Empty)
                 : string.Empty;
 
+            var mport = GetQuery(query, "mport", GetQuery(query, "ports", string.Empty));
+            var hopInterval = GetQuery(query, "hop_interval", GetQuery(query, "hop-interval", string.Empty));
+            var pinSha256 = GetQuery(query, "pinSHA256", string.Empty);
+
             return new ProxyNode
             {
                 RawUri = rawUri,
@@ -340,6 +473,9 @@ namespace V2SubAuto.Services
                 Port = port,
                 Password = SafeUnescape(userInfo),
                 SalamanderPass = salamanderPass,
+                Hysteria2Ports = mport,
+                Hysteria2HopInterval = hopInterval,
+                CertificatePinSha256 = pinSha256,
                 StreamSecurity = "tls",
                 Sni = GetQuery(query, "sni", cleanHost),
                 Alpn = GetQuery(query, "alpn", string.Empty),
@@ -442,6 +578,61 @@ namespace V2SubAuto.Services
                 WgReserved = GetQuery(query, "reserved", string.Empty),
                 WgLocalAddress = GetQuery(query, "address", "172.16.0.2/32"),
                 WgMtu = mtu
+            };
+        }
+
+        private static ProxyNode? ParseHttpProxy(string rawUri, string sourceName)
+        {
+            if (!TrySplitProxyUri(rawUri, "http://", defaultPort: 0, out var rawUserInfo, out var host, out var port, out _, out var fragment))
+                return null;
+
+            var cleanHost = UnwrapIpv6(host);
+            var remarks = DecodeFragment(fragment, $"{cleanHost}:{port}");
+            string user = string.Empty, pass = string.Empty;
+
+            if (!string.IsNullOrEmpty(rawUserInfo))
+            {
+                var parts = rawUserInfo.Split(':', 2);
+                user = SafeUnescape(parts[0]);
+                if (parts.Length > 1) pass = SafeUnescape(parts[1]);
+            }
+
+            return new ProxyNode
+            {
+                RawUri = rawUri,
+                SourceName = sourceName,
+                Protocol = ProxyProtocol.Http,
+                Remarks = remarks,
+                Address = cleanHost,
+                Port = port,
+                Username = user,
+                Password = pass
+            };
+        }
+
+        private static ProxyNode? ParseAnyTls(string rawUri, string sourceName)
+        {
+            if (!TrySplitProxyUri(rawUri, "anytls://", defaultPort: 443, out var rawUserInfo, out var host, out var port, out var queryPart, out var fragment))
+                return null;
+
+            var query = ParseQuery(queryPart);
+            var cleanHost = UnwrapIpv6(host);
+            var remarks = DecodeFragment(fragment, $"{cleanHost}:{port}");
+
+            return new ProxyNode
+            {
+                RawUri = rawUri,
+                SourceName = sourceName,
+                Protocol = ProxyProtocol.AnyTls,
+                Remarks = remarks,
+                Address = cleanHost,
+                Port = port,
+                Password = SafeUnescape(rawUserInfo),
+                StreamSecurity = "tls",
+                Sni = GetQuery(query, "sni", cleanHost),
+                Alpn = GetQuery(query, "alpn", string.Empty),
+                Fingerprint = GetQuery(query, "fp", string.Empty),
+                AllowInsecure = IsTrue(GetQuery(query, "insecure", GetQuery(query, "allowInsecure", "0")))
             };
         }
 
@@ -657,7 +848,7 @@ namespace V2SubAuto.Services
 
         private static bool LooksLikeUriList(string text)
         {
-            return text.Contains("vmess://", StringComparison.OrdinalIgnoreCase)
+            if (text.Contains("vmess://", StringComparison.OrdinalIgnoreCase)
                 || text.Contains("vless://", StringComparison.OrdinalIgnoreCase)
                 || text.Contains("trojan://", StringComparison.OrdinalIgnoreCase)
                 || text.Contains("ss://", StringComparison.OrdinalIgnoreCase)
@@ -665,7 +856,23 @@ namespace V2SubAuto.Services
                 || text.Contains("hysteria2://", StringComparison.OrdinalIgnoreCase)
                 || text.Contains("tuic://", StringComparison.OrdinalIgnoreCase)
                 || text.Contains("socks://", StringComparison.OrdinalIgnoreCase)
-                || text.Contains("wireguard://", StringComparison.OrdinalIgnoreCase);
+                || text.Contains("wireguard://", StringComparison.OrdinalIgnoreCase)
+                || text.Contains("anytls://", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // Recognize plain-text HTTP proxy lists only when a line starts directly with http:// (avoids false positives on HTML pages)
+            using var reader = new StringReader(text);
+            string? line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                var trimmed = line.TrimStart('\uFEFF').Trim();
+                if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
         }
 
         public static string? TryDecodeBase64(string input)

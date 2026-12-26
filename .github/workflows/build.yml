@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Optional pinned core tags (set to a specific tag like "v26.7.11" / "v1.13.0" for reproducible releases, or leave "latest" with mandatory SHA-256 verification)
+  XRAY_RELEASE_TAG: latest
+  SINGBOX_RELEASE_TAG: latest
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -18,10 +23,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Setup .NET 8
+      - name: Setup .NET 10
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
       - name: Publish V2SubAuto (win-x64 self-contained)
         run: |
@@ -32,21 +37,81 @@ jobs:
             -p:PublishReadyToRun=true `
             -o publish/V2SubAuto
 
-      - name: Download latest Xray-core and sing-box binaries
+      - name: Download and verify Xray-core and sing-box binaries
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $headers = @{ "User-Agent" = "V2SubAuto-CI" }
           if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
 
+          function Get-ExpectedSha256 {
+            param(
+              [object]$Release,
+              [object]$Asset,
+              [hashtable]$Headers
+            )
+
+            # 1. GitHub Releases API asset digest ("sha256:<hex>")
+            if ($Asset.digest -and $Asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+              return $Matches[1].ToLowerInvariant()
+            }
+
+            # 2. Companion .dgst file (used by Xray-core: "SHA2-256= <hex>")
+            $dgstAsset = $Release.assets | Where-Object { $_.name -eq "$($Asset.name).dgst" } | Select-Object -First 1
+            if ($dgstAsset) {
+              $dgstText = (Invoke-WebRequest -Uri $dgstAsset.browser_download_url -Headers $Headers).Content
+              if ($dgstText -match 'SHA2-256\s*=\s*([0-9a-fA-F]{64})') {
+                return $Matches[1].ToLowerInvariant()
+              }
+            }
+
+            # 3. Companion checksums / sha256sums asset
+            $sumAsset = $Release.assets | Where-Object {
+              $_.name -match '(?i)(sha256|checksums)' -and $_.name -notmatch '\.(sig|asc)$'
+            } | Select-Object -First 1
+            if ($sumAsset) {
+              $sumText = (Invoke-WebRequest -Uri $sumAsset.browser_download_url -Headers $Headers).Content
+              $escapedName = [regex]::Escape($Asset.name)
+              if ($sumText -match "(?m)^([0-9a-fA-F]{64})\s+\*?$escapedName\s*$") {
+                return $Matches[1].ToLowerInvariant()
+              }
+            }
+
+            return $null
+          }
+
+          function Assert-FileSha256 {
+            param(
+              [string]$FilePath,
+              [string]$ExpectedSha256,
+              [string]$Label
+            )
+            if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+              throw "Refusing to extract ${Label}: no upstream SHA-256 digest was published for verification."
+            }
+            $actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
+              throw "SHA-256 verification failed for ${Label}. Expected: ${ExpectedSha256}, Actual: ${actual}"
+            }
+            Write-Host "Verified ${Label} SHA-256: ${actual}"
+            return $actual
+          }
+
           # 1. Xray-core
           New-Item -ItemType Directory -Force -Path "publish/V2SubAuto/bin/xray" | Out-Null
-          $xrayRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/XTLS/Xray-core/releases/latest" -Headers $headers
+          $xrayApi = if ($env:XRAY_RELEASE_TAG -and $env:XRAY_RELEASE_TAG -ne "latest") {
+            "https://api.github.com/repos/XTLS/Xray-core/releases/tags/$($env:XRAY_RELEASE_TAG)"
+          } else {
+            "https://api.github.com/repos/XTLS/Xray-core/releases/latest"
+          }
+          $xrayRelease = Invoke-RestMethod -Uri $xrayApi -Headers $headers
           $xrayAsset = $xrayRelease.assets | Where-Object { $_.name -eq "Xray-windows-64.zip" } | Select-Object -First 1
           if (-not $xrayAsset) {
-            throw "Failed to locate Xray-windows-64.zip in latest Xray-core release."
+            throw "Failed to locate Xray-windows-64.zip in Xray-core release $($xrayRelease.tag_name)."
           }
+          $xrayExpectedSha = Get-ExpectedSha256 -Release $xrayRelease -Asset $xrayAsset -Headers $headers
           Invoke-WebRequest -Uri $xrayAsset.browser_download_url -OutFile "xray.zip"
+          $xraySha = Assert-FileSha256 -FilePath "xray.zip" -ExpectedSha256 $xrayExpectedSha -Label "Xray-core $($xrayRelease.tag_name) ($($xrayAsset.name))"
           Expand-Archive -Path "xray.zip" -DestinationPath "xray_tmp" -Force
           if (-not (Test-Path "xray_tmp/xray.exe")) {
             throw "xray.exe was not found inside Xray-windows-64.zip."
@@ -56,14 +121,21 @@ jobs:
 
           # 2. sing-box
           New-Item -ItemType Directory -Force -Path "publish/V2SubAuto/bin/sing_box" | Out-Null
-          $sbRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest" -Headers $headers
+          $sbApi = if ($env:SINGBOX_RELEASE_TAG -and $env:SINGBOX_RELEASE_TAG -ne "latest") {
+            "https://api.github.com/repos/SagerNet/sing-box/releases/tags/$($env:SINGBOX_RELEASE_TAG)"
+          } else {
+            "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
+          }
+          $sbRelease = Invoke-RestMethod -Uri $sbApi -Headers $headers
           $sbAsset = $sbRelease.assets | Where-Object {
             $_.name -like "*-windows-amd64.zip" -and $_.name -notlike "*legacy*" -and $_.name -notlike "*fips*"
           } | Select-Object -First 1
           if (-not $sbAsset) {
-            throw "Failed to locate windows-amd64.zip in latest sing-box release."
+            throw "Failed to locate windows-amd64.zip in sing-box release $($sbRelease.tag_name)."
           }
+          $sbExpectedSha = Get-ExpectedSha256 -Release $sbRelease -Asset $sbAsset -Headers $headers
           Invoke-WebRequest -Uri $sbAsset.browser_download_url -OutFile "singbox.zip"
+          $sbSha = Assert-FileSha256 -FilePath "singbox.zip" -ExpectedSha256 $sbExpectedSha -Label "sing-box $($sbRelease.tag_name) ($($sbAsset.name))"
           Expand-Archive -Path "singbox.zip" -DestinationPath "sb_tmp" -Force
           $sbExe = Get-ChildItem -Path "sb_tmp" -Filter "sing-box.exe" -Recurse | Select-Object -First 1
           if (-not $sbExe) {
@@ -71,6 +143,22 @@ jobs:
           }
           Copy-Item $sbExe.FullName "publish/V2SubAuto/bin/sing_box/sing-box.exe" -Force
           Remove-Item "singbox.zip", "sb_tmp" -Recurse -Force
+
+          # Record bundled core versions and verified digests
+          $manifest = [ordered]@{
+            builtUtc = (Get-Date).ToUniversalTime().ToString("o")
+            xray = [ordered]@{
+              tag = $xrayRelease.tag_name
+              asset = $xrayAsset.name
+              archiveSha256 = $xraySha
+            }
+            singBox = [ordered]@{
+              tag = $sbRelease.tag_name
+              asset = $sbAsset.name
+              archiveSha256 = $sbSha
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "publish/V2SubAuto/bin/core_manifest.json" -Encoding UTF8
 
           # Verify both binaries are present before packaging
           if (-not (Test-Path "publish/V2SubAuto/bin/xray/xray.exe") -or -not (Test-Path "publish/V2SubAuto/bin/sing_box/sing-box.exe")) {
@@ -87,7 +175,7 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
-          name: V2SubAuto-win-x64
+          name: V2SubAuto-win-x64.zip
           path: V2SubAuto-win-x64.zip
           archive: false
           retention-days: 30
@@ -103,7 +191,11 @@ jobs:
       - name: Download build artifact
         uses: actions/download-artifact@v7
         with:
-          name: V2SubAuto-win-x64
+          name: V2SubAuto-win-x64.zip
+
+      - name: Verify release ZIP exists
+        run: |
+          test -s V2SubAuto-win-x64.zip
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3

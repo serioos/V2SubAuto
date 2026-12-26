@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -16,13 +17,21 @@ namespace V2SubAuto.Services
         private readonly Process _process;
         private readonly string _tempConfigPath;
         private readonly IReadOnlyCollection<int>? _leasedPorts;
+        private readonly Action<int>? _onDisposed;
+        private readonly int _processId;
         private bool _disposed;
 
-        public CoreProcessInstance(Process process, string tempConfigPath, IReadOnlyCollection<int>? leasedPorts = null)
+        public CoreProcessInstance(
+            Process process,
+            string tempConfigPath,
+            IReadOnlyCollection<int>? leasedPorts = null,
+            Action<int>? onDisposed = null)
         {
             _process = process;
             _tempConfigPath = tempConfigPath;
             _leasedPorts = leasedPorts;
+            _onDisposed = onDisposed;
+            try { _processId = process.Id; } catch { _processId = -1; }
         }
 
         public bool HasExited
@@ -52,6 +61,10 @@ namespace V2SubAuto.Services
             }
             finally
             {
+                if (_processId > 0)
+                {
+                    try { _onDisposed?.Invoke(_processId); } catch { }
+                }
                 try { _process.Dispose(); } catch { }
                 try
                 {
@@ -68,14 +81,17 @@ namespace V2SubAuto.Services
     {
         private readonly string _tempDirectory;
         private readonly object _jobLock = new();
+        private readonly ConcurrentDictionary<int, Process> _trackedProcesses = new();
         private IntPtr _jobHandle;
         private static readonly Regex AnsiEscapeRegex = new(@"\x1B\[[0-9;]*[A-Za-z]", RegexOptions.Compiled);
         private static readonly Regex NodeIdentifierRegex = new(@"(?:proxy|mixed|relay)\d+|(?:outbound|endpoint|inbound)\[\d+\]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private bool _disposed;
 
-        public CoreProcessRunner(string baseDirectory)
+        public event Action<string>? OnWarning;
+
+        public CoreProcessRunner(string dataDirectory)
         {
-            _tempDirectory = Path.Combine(baseDirectory, "temp");
+            _tempDirectory = Path.Combine(dataDirectory, "temp");
             Directory.CreateDirectory(_tempDirectory);
             _jobHandle = OperatingSystem.IsWindows() ? CreateKillOnCloseJobObject() : IntPtr.Zero;
         }
@@ -98,6 +114,7 @@ namespace V2SubAuto.Services
 
             string? configPath = null;
             Process? proc = null;
+            int childPid = -1;
 
             try
             {
@@ -139,9 +156,6 @@ namespace V2SubAuto.Services
                     {
                         lastNonWarningLine = trimmed;
 
-                        // Go runtime crashes print the real cause ("panic: ...") first, followed by a generic
-                        // "fatal error: panic holding locks" and goroutine stack lines. Keep the first panic line
-                        // so the useful message isn't overwritten by the generic ones that follow it.
                         if (panicLine == null && trimmed.StartsWith("panic:", StringComparison.OrdinalIgnoreCase))
                         {
                             panicLine = trimmed;
@@ -150,7 +164,6 @@ namespace V2SubAuto.Services
                             trimmed.Contains("infra/conf", StringComparison.OrdinalIgnoreCase) ||
                             trimmed.Contains("FATAL", StringComparison.OrdinalIgnoreCase))
                         {
-                            // Keep the first fatal line, unless a later line specifically identifies a node tag/index
                             if (fatalLine == null ||
                                 (!NodeIdentifierRegex.IsMatch(fatalLine) && NodeIdentifierRegex.IsMatch(trimmed)))
                             {
@@ -180,22 +193,37 @@ namespace V2SubAuto.Services
                     return (null, "Process failed to start.");
                 }
 
+                childPid = proc.Id;
+                _trackedProcesses[childPid] = proc;
+
                 lock (_jobLock)
                 {
                     if (_jobHandle != IntPtr.Zero)
                     {
-                        try { AssignProcessToJobObject(_jobHandle, proc.Handle); } catch { }
+                        try
+                        {
+                            if (!AssignProcessToJobObject(_jobHandle, proc.Handle))
+                            {
+                                int win32Err = Marshal.GetLastWin32Error();
+                                OnWarning?.Invoke($"AssignProcessToJobObject failed for core PID {childPid} (Win32 error {win32Err}); using explicit process-tree cleanup fallback.");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            OnWarning?.Invoke($"AssignProcessToJobObject exception for core PID {childPid}: {ex.Message}");
+                        }
                     }
                 }
 
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
 
-                // Fast readiness polling (15ms loop, scaled deadline for large batches, probing both first and last inbounds)
+                // Fast readiness polling (15ms loop, scaled deadline for large batches, verifying child PID ownership on Windows)
                 int startupBudgetMs = Math.Clamp(2500 + nodeCount * 8, 2500, 6000);
                 var deadline = Stopwatch.StartNew();
                 bool firstReady = firstProbePort <= 0 || firstProbePort == probePort;
                 bool lastReady = probePort <= 0;
+                string? portCollisionError = null;
 
                 while (deadline.ElapsedMilliseconds < startupBudgetMs)
                 {
@@ -204,20 +232,39 @@ namespace V2SubAuto.Services
                     if (proc.HasExited)
                     {
                         var err = await CaptureExitErrorAsync(proc, stdoutDone.Task, stderrDone.Task, outputLock, () => panicLine ?? fatalLine, () => lastNonWarningLine).ConfigureAwait(false);
+                        UntrackProcess(childPid);
                         proc.Dispose();
                         TryDelete(configPath);
                         PortAllocator.ReleasePorts(leasedPorts);
                         return (null, err);
                     }
 
-                    if (!firstReady && await IsLocalPortListeningAsync(firstProbePort, ct).ConfigureAwait(false))
+                    if (!firstReady)
                     {
-                        firstReady = true;
+                        var check = await CheckLocalPortReadyForPidAsync(firstProbePort, childPid, ct).ConfigureAwait(false);
+                        if (check.ForeignOwnerPid > 0)
+                        {
+                            portCollisionError = $"Port {firstProbePort} is occupied by unrelated process PID {check.ForeignOwnerPid} (expected core PID {childPid}).";
+                            break;
+                        }
+                        if (check.IsReady)
+                        {
+                            firstReady = true;
+                        }
                     }
 
-                    if (!lastReady && await IsLocalPortListeningAsync(probePort, ct).ConfigureAwait(false))
+                    if (!lastReady)
                     {
-                        lastReady = true;
+                        var check = await CheckLocalPortReadyForPidAsync(probePort, childPid, ct).ConfigureAwait(false);
+                        if (check.ForeignOwnerPid > 0)
+                        {
+                            portCollisionError = $"Port {probePort} is occupied by unrelated process PID {check.ForeignOwnerPid} (expected core PID {childPid}).";
+                            break;
+                        }
+                        if (check.IsReady)
+                        {
+                            lastReady = true;
+                        }
                     }
 
                     if (firstReady && lastReady)
@@ -233,9 +280,20 @@ namespace V2SubAuto.Services
                     await Task.Delay(15, ct).ConfigureAwait(false);
                 }
 
+                if (portCollisionError != null)
+                {
+                    KillAndWait(proc);
+                    UntrackProcess(childPid);
+                    proc.Dispose();
+                    TryDelete(configPath);
+                    PortAllocator.ReleasePorts(leasedPorts);
+                    return (null, portCollisionError);
+                }
+
                 if (proc.HasExited)
                 {
                     var err = await CaptureExitErrorAsync(proc, stdoutDone.Task, stderrDone.Task, outputLock, () => panicLine ?? fatalLine, () => lastNonWarningLine).ConfigureAwait(false);
+                    UntrackProcess(childPid);
                     proc.Dispose();
                     TryDelete(configPath);
                     PortAllocator.ReleasePorts(leasedPorts);
@@ -247,17 +305,19 @@ namespace V2SubAuto.Services
                     int missingPort = !firstReady ? firstProbePort : probePort;
                     KillAndWait(proc);
                     var err = await CaptureExitErrorAsync(proc, stdoutDone.Task, stderrDone.Task, outputLock, () => panicLine ?? fatalLine, () => lastNonWarningLine).ConfigureAwait(false);
+                    UntrackProcess(childPid);
                     proc.Dispose();
                     TryDelete(configPath);
                     PortAllocator.ReleasePorts(leasedPorts);
-                    return (null, $"Core did not open port {missingPort} within {startupBudgetMs}ms ({err})");
+                    return (null, $"Core (PID {childPid}) did not open port {missingPort} within {startupBudgetMs}ms ({err})");
                 }
 
-                return (new CoreProcessInstance(proc, configPath, leasedPorts), null);
+                return (new CoreProcessInstance(proc, configPath, leasedPorts, UntrackProcess), null);
             }
             catch (OperationCanceledException)
             {
                 KillAndWait(proc);
+                UntrackProcess(childPid);
                 try { proc?.Dispose(); } catch { }
                 if (configPath != null) TryDelete(configPath);
                 PortAllocator.ReleasePorts(leasedPorts);
@@ -266,10 +326,19 @@ namespace V2SubAuto.Services
             catch (Exception ex)
             {
                 KillAndWait(proc);
+                UntrackProcess(childPid);
                 try { proc?.Dispose(); } catch { }
                 if (configPath != null) TryDelete(configPath);
                 PortAllocator.ReleasePorts(leasedPorts);
                 return (null, ex.Message);
+            }
+        }
+
+        private void UntrackProcess(int pid)
+        {
+            if (pid > 0)
+            {
+                _trackedProcesses.TryRemove(pid, out _);
             }
         }
 
@@ -313,6 +382,29 @@ namespace V2SubAuto.Services
             }
         }
 
+        private static async Task<(bool IsReady, int ForeignOwnerPid)> CheckLocalPortReadyForPidAsync(int port, int expectedPid, CancellationToken ct)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                if (TryGetWindowsTcpListenerOwnerPid(port, out int ownerPid))
+                {
+                    if (ownerPid == expectedPid)
+                    {
+                        return (true, 0);
+                    }
+                    if (ownerPid > 0)
+                    {
+                        return (false, ownerPid);
+                    }
+                    return (false, 0);
+                }
+            }
+
+            // Fallback when non-Windows or TCP table query unavailable
+            bool listening = await IsLocalPortListeningAsync(port, ct).ConfigureAwait(false);
+            return (listening, 0);
+        }
+
         private static async Task<bool> IsLocalPortListeningAsync(int port, CancellationToken ct)
         {
             try
@@ -352,6 +444,16 @@ namespace V2SubAuto.Services
             {
                 if (_disposed) return;
                 _disposed = true;
+
+                // Explicit fallback cleanup for any tracked child processes (e.g., if job assignment failed)
+                foreach (var kvp in _trackedProcesses)
+                {
+                    if (_trackedProcesses.TryRemove(kvp.Key, out var p))
+                    {
+                        KillAndWait(p);
+                    }
+                }
+
                 if (_jobHandle != IntPtr.Zero)
                 {
                     try { CloseHandle(_jobHandle); } catch { }
@@ -363,6 +465,85 @@ namespace V2SubAuto.Services
         private static void TryDelete(string path)
         {
             try { if (File.Exists(path)) File.Delete(path); } catch { }
+        }
+
+        // =====================================================================
+        // Win32 TCP Listener Owner PID Check (GetExtendedTcpTable)
+        // =====================================================================
+        private const int AfInet = 2;
+        private const int TcpTableOwnerPidListener = 3;
+        private const uint MibTcpStateListen = 2;
+        private const uint LoopbackIpv4NetworkOrder = 0x0100007F; // 127.0.0.1 in network byte order
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MIB_TCPROW_OWNER_PID
+        {
+            public uint dwState;
+            public uint dwLocalAddr;
+            public uint dwLocalPort;
+            public uint dwRemoteAddr;
+            public uint dwRemotePort;
+            public uint dwOwningPid;
+        }
+
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern uint GetExtendedTcpTable(
+            IntPtr pTcpTable,
+            ref int pdwSize,
+            [MarshalAs(UnmanagedType.Bool)] bool bOrder,
+            int ulAf,
+            int tableClass,
+            uint reserved);
+
+        private static bool TryGetWindowsTcpListenerOwnerPid(int targetPort, out int ownerPid)
+        {
+            ownerPid = 0;
+            try
+            {
+                int bufferSize = 0;
+                _ = GetExtendedTcpTable(IntPtr.Zero, ref bufferSize, false, AfInet, TcpTableOwnerPidListener, 0);
+                if (bufferSize <= 0)
+                    return false;
+
+                IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+                try
+                {
+                    uint ret = GetExtendedTcpTable(buffer, ref bufferSize, false, AfInet, TcpTableOwnerPidListener, 0);
+                    if (ret != 0)
+                        return false;
+
+                    int rowCount = Marshal.ReadInt32(buffer);
+                    IntPtr rowPtr = IntPtr.Add(buffer, 4);
+                    int rowSize = Marshal.SizeOf<MIB_TCPROW_OWNER_PID>();
+
+                    for (int i = 0; i < rowCount; i++)
+                    {
+                        var row = Marshal.PtrToStructure<MIB_TCPROW_OWNER_PID>(rowPtr);
+                        if (row.dwState == MibTcpStateListen &&
+                            (row.dwLocalAddr == LoopbackIpv4NetworkOrder || row.dwLocalAddr == 0))
+                        {
+                            int localPort = (int)(((row.dwLocalPort & 0xFF) << 8) | ((row.dwLocalPort >> 8) & 0xFF));
+                            if (localPort == targetPort)
+                            {
+                                ownerPid = (int)row.dwOwningPid;
+                                return true;
+                            }
+                        }
+                        rowPtr = IntPtr.Add(rowPtr, rowSize);
+                    }
+
+                    // Table query succeeded and no process is listening on targetPort yet
+                    return true;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         // =====================================================================

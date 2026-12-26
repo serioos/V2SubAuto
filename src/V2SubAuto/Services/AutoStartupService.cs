@@ -57,18 +57,25 @@ namespace V2SubAuto.Services
             return Path.Combine(AppContext.BaseDirectory, "V2SubAuto.exe");
         }
 
-        public static bool Apply(bool enable)
+        public static bool Apply(bool enable) => Apply(enable, out _);
+
+        public static bool Apply(bool enable, out string? errorMessage)
         {
+            errorMessage = null;
             try
             {
-                using var key = Registry.CurrentUser.OpenSubKey(RunRegistryPath, writable: true);
-                if (key == null) return false;
-
                 var name = GetRegistryValueName();
                 var legacyName = TryGetLegacyMd5RegistryValueName();
 
                 if (enable)
                 {
+                    using var key = Registry.CurrentUser.CreateSubKey(RunRegistryPath, writable: true);
+                    if (key == null)
+                    {
+                        errorMessage = $"Could not open or create HKCU\\{RunRegistryPath}.";
+                        return false;
+                    }
+
                     var exePath = GetExecutablePath();
                     key.SetValue(name, $"\"{exePath}\" --autostart", RegistryValueKind.String);
                     if (!string.IsNullOrEmpty(legacyName) && !string.Equals(legacyName, name, StringComparison.Ordinal))
@@ -78,6 +85,13 @@ namespace V2SubAuto.Services
                 }
                 else
                 {
+                    using var key = Registry.CurrentUser.OpenSubKey(RunRegistryPath, writable: true);
+                    if (key == null)
+                    {
+                        // Run key does not exist, so auto-start is already disabled
+                        return true;
+                    }
+
                     key.DeleteValue(name, throwOnMissingValue: false);
                     if (!string.IsNullOrEmpty(legacyName))
                     {
@@ -86,8 +100,9 @@ namespace V2SubAuto.Services
                 }
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                errorMessage = ex.Message;
                 return false;
             }
         }

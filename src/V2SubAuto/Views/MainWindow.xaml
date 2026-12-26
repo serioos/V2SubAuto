@@ -40,9 +40,9 @@
                         <TextBlock x:Name="TxtShareUrlMeta" Text="" Foreground="{StaticResource TextMuted}" FontSize="11.5" Margin="10,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
                     <StackPanel x:Name="LanUrlPanel" Orientation="Horizontal" Margin="0,4,0,0" VerticalAlignment="Center">
-                        <TextBlock Text="LAN URL: " Foreground="{StaticResource TextMuted}" FontSize="12.5" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="TxtLanSubUrl" Text="Detecting LAN IP..." Foreground="#34D399" FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center"/>
-                        <Button x:Name="BtnCopyLanUrl" Content="Copy LAN URL" Style="{StaticResource SecondaryButton}" Padding="8,3" Margin="10,0,0,0" FontSize="11.5" Click="BtnCopyLanUrl_Click"/>
+                        <TextBlock Text="Sub URL: " Foreground="{StaticResource TextMuted}" FontSize="12.5" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtLanSubUrl" Text="Starting server..." Foreground="#34D399" FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center"/>
+                        <Button x:Name="BtnCopyLanUrl" Content="Copy Sub URL" Style="{StaticResource SecondaryButton}" Padding="8,3" Margin="10,0,0,0" FontSize="11.5" Click="BtnCopyLanUrl_Click"/>
                     </StackPanel>
                 </StackPanel>
 
@@ -288,7 +288,7 @@
                                     <TextBlock Text="Local HTTP Port (serves /sub &amp; /raw)" Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,0,0,4"/>
                                     <TextBox x:Name="TxtLocalPort"/>
 
-                                    <CheckBox x:Name="ChkAllowLan" Content="Allow LAN / local network access (other devices)" Margin="0,10,0,4" ToolTip="Bind the HTTP server to 0.0.0.0 so phones, tablets, and other devices on your LAN can fetch configs via the LAN URL."/>
+                                    <CheckBox x:Name="ChkAllowLan" Content="Allow LAN / local network access (other devices)" Margin="0,10,0,4" ToolTip="When unchecked (default), binds to 127.0.0.1 only. When checked, also binds to your detected private RFC1918 LAN IP (never 0.0.0.0). All endpoints require the access token."/>
                                     <CheckBox x:Name="ChkAppendMetrics" Content="Append [delay | speed] to config remarks" Margin="0,4,0,4"/>
 
                                     <TextBlock Text="Output Sort Order" Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,8,0,4"/>

@@ -201,6 +201,15 @@ namespace V2SubAuto.Services
         }
 
         /// <summary>
+        /// Returns true if this Shadowsocks node requires a SIP003 transport plugin that is not executed
+        /// by V2SubAuto's bundled Xray/sing-box cores (and therefore must not be silently tested as plain Shadowsocks).
+        /// </summary>
+        public static bool IsUnsupportedShadowsocksPlugin(ProxyNode n)
+        {
+            return n.Protocol == ProxyProtocol.Shadowsocks && !string.IsNullOrWhiteSpace(n.SsPlugin);
+        }
+
+        /// <summary>
         /// Returns true if sing-box natively supports this node's protocol and transport.
         /// </summary>
         public static bool CanRunInSingbox(ProxyNode n)
@@ -893,6 +902,9 @@ namespace V2SubAuto.Services
 
                 case ProxyProtocol.Shadowsocks:
                 {
+                    // Do not silently strip SIP003 plugins and test plugin-enabled nodes as plain Shadowsocks
+                    if (IsUnsupportedShadowsocksPlugin(n))
+                        return null;
                     if (string.IsNullOrWhiteSpace(n.SsMethod) || !ValidXraySsMethods.Contains(n.SsMethod))
                         return null;
                     if (string.IsNullOrWhiteSpace(n.Password))
@@ -918,6 +930,9 @@ namespace V2SubAuto.Services
                 case ProxyProtocol.Socks:
                     return BuildXraySocksOutbound(n, tag);
 
+                case ProxyProtocol.Http:
+                    return BuildXrayHttpOutbound(n, tag);
+
                 default:
                     return null;
             }
@@ -941,6 +956,36 @@ namespace V2SubAuto.Services
                 ["tag"] = tag,
                 ["protocol"] = "socks",
                 ["settings"] = settings
+            };
+        }
+
+        private static JsonObject BuildXrayHttpOutbound(ProxyNode n, string tag)
+        {
+            var server = new JsonObject
+            {
+                ["address"] = n.Address,
+                ["port"] = n.Port
+            };
+            if (!string.IsNullOrEmpty(n.Username) || !string.IsNullOrEmpty(n.Password))
+            {
+                server["users"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["user"] = n.Username,
+                        ["pass"] = n.Password
+                    }
+                };
+            }
+
+            return new JsonObject
+            {
+                ["tag"] = tag,
+                ["protocol"] = "http",
+                ["settings"] = new JsonObject
+                {
+                    ["servers"] = new JsonArray { server }
+                }
             };
         }
 
@@ -1271,15 +1316,32 @@ namespace V2SubAuto.Services
                 case ProxyProtocol.Hysteria2:
                 {
                     if (string.IsNullOrWhiteSpace(n.Password)) return null;
+                    var tlsObj = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: true);
+                    if (tlsObj == null) return null;
+
                     var obj = new JsonObject
                     {
                         ["type"] = "hysteria2",
                         ["tag"] = tag,
                         ["server"] = n.Address,
-                        ["server_port"] = n.Port,
                         ["password"] = n.Password,
-                        ["tls"] = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: true)
+                        ["tls"] = tlsObj
                     };
+
+                    var serverPorts = ParseSingboxServerPorts(n.Hysteria2Ports);
+                    if (serverPorts != null && serverPorts.Count > 0)
+                    {
+                        obj["server_ports"] = serverPorts;
+                        if (!string.IsNullOrWhiteSpace(n.Hysteria2HopInterval))
+                        {
+                            obj["hop_interval"] = NormalizeHopInterval(n.Hysteria2HopInterval);
+                        }
+                    }
+                    else
+                    {
+                        obj["server_port"] = n.Port;
+                    }
+
                     if (!string.IsNullOrEmpty(n.SalamanderPass))
                     {
                         obj["obfs"] = new JsonObject
@@ -1290,9 +1352,28 @@ namespace V2SubAuto.Services
                     }
                     return obj;
                 }
+                case ProxyProtocol.AnyTls:
+                {
+                    if (string.IsNullOrWhiteSpace(n.Password)) return null;
+                    var tlsObj = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: false);
+                    if (tlsObj == null) return null;
+
+                    return new JsonObject
+                    {
+                        ["type"] = "anytls",
+                        ["tag"] = tag,
+                        ["server"] = n.Address,
+                        ["server_port"] = n.Port,
+                        ["password"] = n.Password,
+                        ["tls"] = tlsObj
+                    };
+                }
                 case ProxyProtocol.Tuic:
                 {
                     if (!Guid.TryParse(n.Username, out _)) return null;
+                    var tlsObj = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: true);
+                    if (tlsObj == null) return null;
+
                     return new JsonObject
                     {
                         ["type"] = "tuic",
@@ -1304,7 +1385,7 @@ namespace V2SubAuto.Services
                         ["congestion_control"] = !string.IsNullOrWhiteSpace(n.CongestionControl) && ValidTuicCongestionControls.Contains(n.CongestionControl.Trim())
                             ? n.CongestionControl.Trim().ToLowerInvariant()
                             : "bbr",
-                        ["tls"] = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: true)
+                        ["tls"] = tlsObj
                     };
                 }
                 case ProxyProtocol.Vless:
@@ -1322,7 +1403,9 @@ namespace V2SubAuto.Services
                     bool hasTls = string.Equals(n.StreamSecurity, "tls", StringComparison.OrdinalIgnoreCase);
                     if (hasTls)
                     {
-                        obj["tls"] = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: false);
+                        var tlsObj = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: false);
+                        if (tlsObj == null) return null;
+                        obj["tls"] = tlsObj;
                         // sing-box only supports xtls-rprx-vision (not xtls-rprx-vision-udp443)
                         if (string.Equals(n.Flow, "xtls-rprx-vision", StringComparison.OrdinalIgnoreCase) &&
                             string.Equals(n.Network, "tcp", StringComparison.OrdinalIgnoreCase))
@@ -1348,7 +1431,9 @@ namespace V2SubAuto.Services
                     };
                     if (string.Equals(n.StreamSecurity, "tls", StringComparison.OrdinalIgnoreCase))
                     {
-                        obj["tls"] = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: false);
+                        var tlsObj = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: false);
+                        if (tlsObj == null) return null;
+                        obj["tls"] = tlsObj;
                     }
                     var transport = BuildSingboxTransport(n);
                     if (transport != null) obj["transport"] = transport;
@@ -1371,7 +1456,9 @@ namespace V2SubAuto.Services
                     };
                     if (string.Equals(n.StreamSecurity, "tls", StringComparison.OrdinalIgnoreCase))
                     {
-                        obj["tls"] = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: false);
+                        var tlsObj = BuildSingboxTls(n, allowInsecureAndUnencrypted, forceEnabled: false);
+                        if (tlsObj == null) return null;
+                        obj["tls"] = tlsObj;
                     }
                     var transport = BuildSingboxTransport(n);
                     if (transport != null) obj["transport"] = transport;
@@ -1580,7 +1667,94 @@ namespace V2SubAuto.Services
             return (comma >= 0 ? host[..comma] : host).Trim();
         }
 
-        private static JsonObject BuildSingboxTls(ProxyNode n, bool allowInsecureAndUnencrypted, bool forceEnabled)
+        private static JsonArray? ParseSingboxServerPorts(string? rawPorts)
+        {
+            if (string.IsNullOrWhiteSpace(rawPorts))
+                return null;
+
+            var result = new JsonArray();
+            foreach (var token in rawPorts.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                int sep = token.IndexOfAny(new[] { '-', ':' });
+                if (sep > 0)
+                {
+                    var left = token[..sep].Trim();
+                    var right = token[(sep + 1)..].Trim();
+                    if (int.TryParse(left, NumberStyles.None, CultureInfo.InvariantCulture, out int start) &&
+                        int.TryParse(right, NumberStyles.None, CultureInfo.InvariantCulture, out int end) &&
+                        start >= 1 && start <= 65535 && end >= start && end <= 65535)
+                    {
+                        result.Add($"{start}:{end}");
+                    }
+                }
+                else if (int.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out int singlePort) &&
+                         singlePort >= 1 && singlePort <= 65535)
+                {
+                    result.Add($"{singlePort}:{singlePort}");
+                }
+            }
+
+            return result.Count > 0 ? result : null;
+        }
+
+        private static string NormalizeHopInterval(string rawInterval)
+        {
+            var trimmed = rawInterval.Trim();
+            if (int.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out int seconds) && seconds > 0)
+                return $"{seconds}s";
+            return trimmed;
+        }
+
+        private static bool TryNormalizeSha256PinBase64(string rawPin, out string base64Pin)
+        {
+            base64Pin = string.Empty;
+            var s = rawPin.Trim();
+            if (s.StartsWith("sha256/", StringComparison.OrdinalIgnoreCase))
+                s = s.Substring("sha256/".Length).Trim();
+            else if (s.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                s = s.Substring("sha256:".Length).Trim();
+
+            if (string.IsNullOrEmpty(s))
+                return false;
+
+            // Colon-separated or plain 64-character hex digest (32 bytes)
+            var hexCandidate = s.Replace(":", string.Empty).Replace("-", string.Empty);
+            if (hexCandidate.Length == 64 && hexCandidate.All(Uri.IsHexDigit))
+            {
+                try
+                {
+                    var bytes = Convert.FromHexString(hexCandidate);
+                    if (bytes.Length == 32)
+                    {
+                        base64Pin = Convert.ToBase64String(bytes);
+                        return true;
+                    }
+                }
+                catch { }
+            }
+
+            // Standard or URL-safe Base64 encoding of a 32-byte SHA-256 digest
+            try
+            {
+                var b64 = s.Replace('-', '+').Replace('_', '/');
+                int mod = b64.Length % 4;
+                if (mod != 1)
+                {
+                    if (mod > 0) b64 = b64.PadRight(b64.Length + (4 - mod), '=');
+                    var bytes = Convert.FromBase64String(b64);
+                    if (bytes.Length == 32)
+                    {
+                        base64Pin = Convert.ToBase64String(bytes);
+                        return true;
+                    }
+                }
+            }
+            catch { }
+
+            return false;
+        }
+
+        private static JsonObject? BuildSingboxTls(ProxyNode n, bool allowInsecureAndUnencrypted, bool forceEnabled)
         {
             bool insecure = allowInsecureAndUnencrypted && n.AllowInsecure;
             var fallbackHost = FirstHost(n.Host);
@@ -1600,6 +1774,15 @@ namespace V2SubAuto.Services
                 foreach (var a in n.Alpn.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                     arr.Add(a);
                 if (arr.Count > 0) tls["alpn"] = arr;
+            }
+            if (!string.IsNullOrWhiteSpace(n.CertificatePinSha256))
+            {
+                if (!TryNormalizeSha256PinBase64(n.CertificatePinSha256, out var normalizedPin))
+                {
+                    // Reject malformed pin rather than silently dropping server authentication pinning
+                    return null;
+                }
+                tls["certificate_public_key_sha256"] = new JsonArray { normalizedPin };
             }
             if (!forceEnabled && !string.IsNullOrEmpty(n.Fingerprint) && ValidFingerprints.Contains(n.Fingerprint))
             {

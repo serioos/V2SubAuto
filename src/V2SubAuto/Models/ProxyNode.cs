@@ -12,7 +12,9 @@ namespace V2SubAuto.Models
         Hysteria2,
         Tuic,
         Socks,
-        WireGuard
+        WireGuard,
+        Http,
+        AnyTls
     }
 
     public enum CoreEngineType
@@ -30,7 +32,7 @@ namespace V2SubAuto.Models
         public ProxyProtocol Protocol { get; set; }
         public CoreEngineType CoreType => Protocol switch
         {
-            ProxyProtocol.Hysteria2 or ProxyProtocol.Tuic or ProxyProtocol.WireGuard => CoreEngineType.SingBox,
+            ProxyProtocol.Hysteria2 or ProxyProtocol.Tuic or ProxyProtocol.WireGuard or ProxyProtocol.AnyTls => CoreEngineType.SingBox,
             _ => CoreEngineType.Xray
         };
 
@@ -38,8 +40,8 @@ namespace V2SubAuto.Models
         public string Remarks { get; set; } = string.Empty;
         public string Address { get; set; } = string.Empty;
         public int Port { get; set; }
-        public string Password { get; set; } = string.Empty; // UUID for vmess/vless, password for trojan/ss/hy2/tuic
-        public string Username { get; set; } = string.Empty; // socks username or tuic uuid
+        public string Password { get; set; } = string.Empty; // UUID for vmess/vless, password for trojan/ss/hy2/tuic/anytls/http
+        public string Username { get; set; } = string.Empty; // socks/http username or tuic uuid
 
         // Protocol extras
         public string VlessEncryption { get; set; } = "none";
@@ -49,6 +51,8 @@ namespace V2SubAuto.Models
         public int VmessAlterId { get; set; } = 0;
         public string Flow { get; set; } = string.Empty;
         public string SalamanderPass { get; set; } = string.Empty;
+        public string Hysteria2Ports { get; set; } = string.Empty;
+        public string Hysteria2HopInterval { get; set; } = string.Empty;
         public string CongestionControl { get; set; } = "bbr";
 
         // Transport extras
@@ -72,6 +76,7 @@ namespace V2SubAuto.Models
         public string PublicKey { get; set; } = string.Empty;
         public string ShortId { get; set; } = string.Empty;
         public string SpiderX { get; set; } = string.Empty;
+        public string CertificatePinSha256 { get; set; } = string.Empty;
         public bool AllowInsecure { get; set; } = false;
 
         // WireGuard extras

@@ -126,15 +126,18 @@ namespace V2SubAuto.Models
         public int SpeedTestTimeoutSeconds { get; set; } = 8;
         public double MinDownloadSpeedMBps { get; set; } = 1.0;
 
-        // Local Subscription Server (LAN URL — hosts V2SubAuto-tested configs)
+        // Local Subscription Server (hosts V2SubAuto-tested configs; loopback-only by default)
         public int LocalServerPort { get; set; } = 18080;
-        public bool AllowLanAccess { get; set; } = true;
+        public bool AllowLanAccess { get; set; } = false;
+        public string LocalServerAccessToken { get; set; } = string.Empty;
         public bool AppendMetricsToRemarks { get; set; } = true;
         public SortOrderMode OutputSortMode { get; set; } = SortOrderMode.SpeedDescending;
         public int MaxOutputConfigs { get; set; } = 0; // 0 = unlimited
 
-        // Share URL Server (hosts all configs from a selected V2RayN subscription group over LAN)
+        // Share URL Server (hosts all configs from a selected V2RayN subscription group; loopback-only by default)
         public int ShareServerPort { get; set; } = 18081;
+        public bool ShareAllowLanAccess { get; set; } = false;
+        public string ShareServerAccessToken { get; set; } = string.Empty;
         public string V2RayNConfigFolder { get; set; } = string.Empty;
         public string V2RayNSubscriptionGroup { get; set; } = string.Empty;
 
@@ -169,10 +172,13 @@ namespace V2SubAuto.Models
             MinDownloadSpeedMBps = MinDownloadSpeedMBps,
             LocalServerPort = LocalServerPort,
             AllowLanAccess = AllowLanAccess,
+            LocalServerAccessToken = LocalServerAccessToken,
             AppendMetricsToRemarks = AppendMetricsToRemarks,
             OutputSortMode = OutputSortMode,
             MaxOutputConfigs = MaxOutputConfigs,
             ShareServerPort = ShareServerPort,
+            ShareAllowLanAccess = ShareAllowLanAccess,
+            ShareServerAccessToken = ShareServerAccessToken,
             V2RayNConfigFolder = V2RayNConfigFolder,
             V2RayNSubscriptionGroup = V2RayNSubscriptionGroup,
             XrayExecutablePath = XrayExecutablePath,

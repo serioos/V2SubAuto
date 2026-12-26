@@ -71,9 +71,9 @@ namespace V2SubAuto
             _settings = _settingsService.Load();
 
             // Sync Windows 11 auto-startup registry entry with settings
-            bool autoStartApplied = AutoStartupService.Apply(_settings.AutoStartWithWindows);
+            bool autoStartApplied = AutoStartupService.Apply(_settings.AutoStartWithWindows, out var autoStartError);
 
-            _coreRunner = new CoreProcessRunner(_settingsService.BaseDirectory);
+            _coreRunner = new CoreProcessRunner(_settingsService.DataDirectory);
             _speedtestEngine = new SpeedtestEngine(_coreRunner, _settingsService);
             _localServer = new LocalSubscriptionServer();
 
@@ -114,14 +114,19 @@ namespace V2SubAuto
             Action<string> captureShareLog = msg => startupLogs.Add(msg);
             _localServer.OnLog += captureLocalLog;
 
-            bool serverStarted = _localServer.Start(_settings.LocalServerPort, _settings.AllowLanAccess);
+            bool serverStarted = _localServer.Start(
+                _settings.LocalServerPort,
+                _settings.AllowLanAccess,
+                _settings.LocalServerAccessToken);
 
             _shareService = new V2RayNShareService();
             _shareService.OnLog += captureShareLog;
             bool shareServerStarted = _shareService.ApplyConfiguration(
                 _settings.V2RayNConfigFolder,
                 _settings.V2RayNSubscriptionGroup,
-                _settings.ShareServerPort);
+                _settings.ShareServerPort,
+                _settings.ShareAllowLanAccess,
+                _settings.ShareServerAccessToken);
 
             _localServer.OnLog -= captureLocalLog;
             _shareService.OnLog -= captureShareLog;
@@ -153,9 +158,12 @@ namespace V2SubAuto
 
             SetupTrayIcon(cachedCount);
 
+            _coreRunner.OnWarning += msg => _mainWindow?.LogWarning(msg);
+
             if (!autoStartApplied)
             {
-                _mainWindow.LogWarning("Could not update Windows auto-startup registry entry.");
+                var detail = string.IsNullOrWhiteSpace(autoStartError) ? string.Empty : $" ({autoStartError})";
+                _mainWindow.LogWarning($"Could not update Windows auto-startup registry entry{detail}.");
             }
 
             if (!serverStarted)
@@ -263,7 +271,7 @@ namespace V2SubAuto
                     if (_shareService.IsConfigured && _shareService.IsRunning && !string.IsNullOrEmpty(_shareService.ShareUrl))
                     {
                         Clipboard.SetText(_shareService.ShareUrl);
-                        _trayIcon?.ShowBalloonTip(2000, "V2SubAuto", $"Copied {_shareService.ShareUrl}", System.Windows.Forms.ToolTipIcon.Info);
+                        _trayIcon?.ShowBalloonTip(2000, "V2SubAuto", $"Copied {_shareService.DisplayShareUrl} (with access token)", System.Windows.Forms.ToolTipIcon.Info);
                     }
                     else
                     {
@@ -281,14 +289,16 @@ namespace V2SubAuto
             {
                 try
                 {
-                    if (!string.IsNullOrEmpty(_localServer.LanSubscriptionUrl))
+                    if (_localServer.IsRunning)
                     {
-                        Clipboard.SetText(_localServer.LanSubscriptionUrl);
-                        _trayIcon?.ShowBalloonTip(2000, "V2SubAuto", $"Copied {_localServer.LanSubscriptionUrl}", System.Windows.Forms.ToolTipIcon.Info);
+                        var urlToCopy = _localServer.LanSubscriptionUrl ?? _localServer.SubscriptionUrl;
+                        var displayUrl = _localServer.DisplayLanSubscriptionUrl ?? _localServer.DisplaySubscriptionUrl;
+                        Clipboard.SetText(urlToCopy);
+                        _trayIcon?.ShowBalloonTip(2000, "V2SubAuto", $"Copied {displayUrl} (with access token)", System.Windows.Forms.ToolTipIcon.Info);
                     }
                     else
                     {
-                        _trayIcon?.ShowBalloonTip(2500, "V2SubAuto", "LAN access is disabled or no LAN IP was detected.", System.Windows.Forms.ToolTipIcon.Warning);
+                        _trayIcon?.ShowBalloonTip(2500, "V2SubAuto", "Local subscription server is not running.", System.Windows.Forms.ToolTipIcon.Warning);
                     }
                 }
                 catch { }

@@ -303,8 +303,13 @@ namespace V2SubAuto.Services
 
                 // 1. Fetch & parse all enabled subscription URLs (compressed, concurrency-limited, with retries)
                 var fetched = await FetchAllSubscriptionsAsync(subsSnapshot, s.UseSystemProxyForDownloads, ct).ConfigureAwait(false);
+                int ssPluginSkipped = fetched.RemoveAll(CoreConfigGenerator.IsUnsupportedShadowsocksPlugin);
+                if (ssPluginSkipped > 0)
+                {
+                    Log($"Excluded {ssPluginSkipped} Shadowsocks config(s) requiring unsupported SIP003 transport plugins.");
+                }
                 UpdateSnapshot(prev => prev with { FetchedCount = fetched.Count });
-                Log($"Fetched {fetched.Count} configs from {subsSnapshot.Count(x => x.Enabled && SubscriptionImportParser.TryParseHttpUrl(x.Url, out _))} active URL(s).");
+                Log($"Fetched {fetched.Count} testable configs from {subsSnapshot.Count(x => x.Enabled && SubscriptionImportParser.TryParseHttpUrl(x.Url, out _))} active URL(s).");
 
                 if (fetched.Count == 0)
                 {
@@ -538,7 +543,7 @@ namespace V2SubAuto.Services
                 var trimmedUrl = sub.Url.Trim();
                 if (!SubscriptionImportParser.TryParseHttpUrl(trimmedUrl, out _))
                 {
-                    Log($"Skipped invalid subscription URL for '{sub.Name}': {trimmedUrl}");
+                    Log($"Skipped invalid subscription URL for '{sub.Name}': {SubscriptionImportParser.RedactUrlForLog(trimmedUrl)}");
                     continue;
                 }
 
@@ -577,20 +582,24 @@ namespace V2SubAuto.Services
                 try
                 {
                     var url = sub.Url.Trim();
+                    var redactedUrl = SubscriptionImportParser.RedactUrlForLog(url);
+                    SubscriptionImportParser.TryParseHttpUrl(url, out var parsedSubUri);
+
                     for (int attempt = 1; attempt <= MaxAttempts; attempt++)
                     {
                         try
                         {
                             if (attempt == 1)
-                                Log($"Downloading subscription: {sub.Name} ({url})");
+                                Log($"Downloading subscription: {sub.Name} ({redactedUrl})");
                             else
                                 Log($"Retrying subscription ({attempt}/{MaxAttempts}): {sub.Name}");
 
                             using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                             attemptCts.CancelAfter(perAttemptTimeout);
 
-                            using var response = await http.GetAsync(
-                                url,
+                            using var request = CreateSubscriptionHttpRequest(parsedSubUri);
+                            using var response = await http.SendAsync(
+                                request,
                                 HttpCompletionOption.ResponseHeadersRead,
                                 attemptCts.Token).ConfigureAwait(false);
                             response.EnsureSuccessStatusCode();
@@ -602,8 +611,24 @@ namespace V2SubAuto.Services
                             }
 
                             var text = await ReadContentWithLimitAsync(response.Content, MaxSubscriptionBytes, attemptCts.Token).ConfigureAwait(false);
-                            var parsed = NodeParser.ParseSubscriptionContent(text, sub.Name);
-                            Log($"Parsed {parsed.Count} configs from {sub.Name}.");
+                            var parseResult = NodeParser.ParseSubscriptionContentWithDiagnostics(text, sub.Name);
+                            var parsed = parseResult.Nodes;
+                            if (parseResult.TotalSkippedCount > 0)
+                            {
+                                var reasons = new List<string>(4);
+                                if (parseResult.UnsupportedSchemeCount > 0) reasons.Add($"{parseResult.UnsupportedSchemeCount} unsupported scheme");
+                                if (parseResult.InvalidUriCount > 0) reasons.Add($"{parseResult.InvalidUriCount} invalid URI");
+                                if (parseResult.InvalidEndpointCount > 0) reasons.Add($"{parseResult.InvalidEndpointCount} invalid host/port");
+                                if (parseResult.MalformedPayloadCount > 0) reasons.Add($"{parseResult.MalformedPayloadCount} malformed payload");
+                                var sampleText = parseResult.SampleDiagnostics.Count > 0
+                                    ? $" [{string.Join("; ", parseResult.SampleDiagnostics)}]"
+                                    : string.Empty;
+                                Log($"Parsed {parsed.Count} configs from {sub.Name} (skipped {parseResult.TotalSkippedCount}: {string.Join(", ", reasons)}{sampleText}).");
+                            }
+                            else
+                            {
+                                Log($"Parsed {parsed.Count} configs from {sub.Name}.");
+                            }
                             return parsed;
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -650,6 +675,35 @@ namespace V2SubAuto.Services
             }
 
             return allNodes;
+        }
+
+        private static HttpRequestMessage CreateSubscriptionHttpRequest(Uri uri)
+        {
+            if (string.IsNullOrEmpty(uri.UserInfo))
+            {
+                return new HttpRequestMessage(HttpMethod.Get, uri);
+            }
+
+            // Translate URI userinfo explicitly into an Authorization: Basic header and strip credentials from the request URI
+            var cleanBuilder = new UriBuilder(uri)
+            {
+                UserName = string.Empty,
+                Password = string.Empty
+            };
+            var req = new HttpRequestMessage(HttpMethod.Get, cleanBuilder.Uri);
+            var decodedUserInfo = uri.UserInfo;
+            try
+            {
+                var parts = uri.UserInfo.Split(':', 2);
+                decodedUserInfo = parts.Length == 2
+                    ? $"{Uri.UnescapeDataString(parts[0])}:{Uri.UnescapeDataString(parts[1])}"
+                    : Uri.UnescapeDataString(parts[0]);
+            }
+            catch { }
+
+            var basicToken = Convert.ToBase64String(Encoding.UTF8.GetBytes(decodedUserInfo));
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", basicToken);
+            return req;
         }
 
         private static async Task<string> ReadContentWithLimitAsync(HttpContent content, int maxBytes, CancellationToken ct)
