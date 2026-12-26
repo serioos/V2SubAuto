@@ -343,14 +343,14 @@ namespace V2SubAuto.Services
                 });
 
                 // 1. Fetch & parse all enabled subscription URLs (compressed, concurrency-limited, with retries)
-                var fetched = await FetchAllSubscriptionsAsync(subsSnapshot, s.UseSystemProxyForDownloads, ct).ConfigureAwait(false);
+                var (fetched, activeUrlCount) = await FetchAllSubscriptionsAsync(subsSnapshot, s.UseSystemProxyForDownloads, ct).ConfigureAwait(false);
                 int ssPluginSkipped = fetched.RemoveAll(CoreConfigGenerator.IsUnsupportedShadowsocksPlugin);
                 if (ssPluginSkipped > 0)
                 {
                     Log($"Excluded {ssPluginSkipped} Shadowsocks config(s) requiring unsupported SIP003 transport plugins.");
                 }
                 UpdateSnapshot(prev => prev with { FetchedCount = fetched.Count });
-                Log($"Fetched {fetched.Count} testable configs from {subsSnapshot.Count(x => x.Enabled && SubscriptionImportParser.TryParseHttpUrl(x.Url, out _))} active URL(s).");
+                Log($"Fetched {fetched.Count} testable configs from {activeUrlCount} active URL(s).");
 
                 if (fetched.Count == 0)
                 {
@@ -575,9 +575,12 @@ namespace V2SubAuto.Services
             }
         }
 
-        private async Task<List<ProxyNode>> FetchAllSubscriptionsAsync(List<SubscriptionSource> subscriptions, bool useSystemProxy, CancellationToken ct)
+        private async Task<(List<ProxyNode> Nodes, int ActiveUrlCount)> FetchAllSubscriptionsAsync(List<SubscriptionSource> subscriptions, bool useSystemProxy, CancellationToken ct)
         {
             var enabled = new List<SubscriptionSource>();
+            var seenUrls = new HashSet<string>(StringComparer.Ordinal);
+            int duplicateUrlCount = 0;
+
             foreach (var sub in subscriptions)
             {
                 if (!sub.Enabled || string.IsNullOrWhiteSpace(sub.Url))
@@ -590,11 +593,23 @@ namespace V2SubAuto.Services
                     continue;
                 }
 
+                var dedupKey = SubscriptionImportParser.NormalizeUrlForDedup(trimmedUrl);
+                if (!seenUrls.Add(dedupKey))
+                {
+                    duplicateUrlCount++;
+                    continue;
+                }
+
                 enabled.Add(sub);
             }
 
+            if (duplicateUrlCount > 0)
+            {
+                Log($"Skipped {duplicateUrlCount} duplicate subscription URL(s).");
+            }
+
             if (enabled.Count == 0)
-                return new List<ProxyNode>();
+                return (new List<ProxyNode>(), 0);
 
             const int MaxConcurrentDownloads = 4;
             const int MaxAttempts = 2;
@@ -717,7 +732,7 @@ namespace V2SubAuto.Services
                 allNodes.AddRange(list);
             }
 
-            return allNodes;
+            return (allNodes, enabled.Count);
         }
 
         private static HttpRequestMessage CreateSubscriptionHttpRequest(Uri uri)

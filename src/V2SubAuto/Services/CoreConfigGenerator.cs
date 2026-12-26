@@ -85,7 +85,7 @@ namespace V2SubAuto.Services
     {
         private static readonly HashSet<string> ValidXrayNetworks = new(StringComparer.OrdinalIgnoreCase)
         {
-            "tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp", "splithttp", "kcp"
+            "tcp", "ws", "grpc", "httpupgrade", "xhttp", "splithttp", "kcp"
         };
 
         private static readonly HashSet<string> ValidSingboxNetworks = new(StringComparer.OrdinalIgnoreCase)
@@ -246,8 +246,8 @@ namespace V2SubAuto.Services
 
         /// <summary>
         /// Selects which core engine should test a node.
-        /// - Routes WebSocket (ws) nodes to sing-box when sing-box is available, since Xray-core
-        ///   deprecated WebSocket transport and plans to remove it in favor of XHTTP.
+        /// - Routes WebSocket (ws) and HTTP/2 (h2) nodes to sing-box when sing-box is available,
+        ///   since Xray-core v24.12+/v26+ removed HTTP/2 transport and deprecated WebSocket in favor of XHTTP.
         /// - When AllowInsecureAndUnencrypted is enabled, routes unencrypted VLESS/Trojan and insecure TLS
         ///   nodes on sing-box-compatible transports to sing-box (which natively allows plaintext
         ///   VLESS/Trojan and tls.insecure=true).
@@ -258,7 +258,8 @@ namespace V2SubAuto.Services
                 return CoreEngineType.SingBox;
 
             if (singboxAvailable &&
-                string.Equals(n.Network, "ws", StringComparison.OrdinalIgnoreCase) &&
+                (string.Equals(n.Network, "ws", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(n.Network, "h2", StringComparison.OrdinalIgnoreCase)) &&
                 CanRunInSingbox(n))
             {
                 return CoreEngineType.SingBox;
@@ -523,7 +524,6 @@ namespace V2SubAuto.Services
 
             if (net.Equals("ws", StringComparison.OrdinalIgnoreCase) ||
                 net.Equals("httpupgrade", StringComparison.OrdinalIgnoreCase) ||
-                net.Equals("h2", StringComparison.OrdinalIgnoreCase) ||
                 net.Equals("xhttp", StringComparison.OrdinalIgnoreCase) ||
                 net.Equals("splithttp", StringComparison.OrdinalIgnoreCase))
             {
@@ -970,31 +970,22 @@ namespace V2SubAuto.Services
 
         private static JsonObject BuildXrayHttpOutbound(ProxyNode n, string tag)
         {
-            var server = new JsonObject
+            var settings = new JsonObject
             {
                 ["address"] = n.Address,
                 ["port"] = n.Port
             };
             if (!string.IsNullOrEmpty(n.Username) || !string.IsNullOrEmpty(n.Password))
             {
-                server["users"] = new JsonArray
-                {
-                    new JsonObject
-                    {
-                        ["user"] = n.Username,
-                        ["pass"] = n.Password
-                    }
-                };
+                settings["user"] = n.Username;
+                settings["pass"] = n.Password;
             }
 
             return new JsonObject
             {
                 ["tag"] = tag,
                 ["protocol"] = "http",
-                ["settings"] = new JsonObject
-                {
-                    ["servers"] = new JsonArray { server }
-                }
+                ["settings"] = settings
             };
         }
 
@@ -1003,7 +994,7 @@ namespace V2SubAuto.Services
             var net = string.IsNullOrWhiteSpace(n.Network) ? "tcp" : n.Network.ToLowerInvariant();
             if (!ValidXrayNetworks.Contains(net))
                 return null;
-            if (net is "ws" or "httpupgrade" or "h2" or "xhttp" or "splithttp" && !IsValidUrlPath(n.Path))
+            if (net is "ws" or "httpupgrade" or "xhttp" or "splithttp" && !IsValidUrlPath(n.Path))
                 return null;
 
             // Normalize legacy "splithttp" alias to canonical "xhttp" for future Xray compatibility
@@ -1123,22 +1114,6 @@ namespace V2SubAuto.Services
                     };
                     if (!string.IsNullOrEmpty(n.GrpcAuthority)) grpc["authority"] = n.GrpcAuthority;
                     stream["grpcSettings"] = grpc;
-                    break;
-                }
-                case "h2":
-                {
-                    var h2 = new JsonObject
-                    {
-                        ["path"] = string.IsNullOrEmpty(n.Path) ? "/" : n.Path
-                    };
-                    if (!string.IsNullOrEmpty(effectiveHost))
-                    {
-                        var hosts = new JsonArray();
-                        foreach (var h in effectiveHost.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                            hosts.Add(h);
-                        h2["host"] = hosts;
-                    }
-                    stream["httpSettings"] = h2;
                     break;
                 }
                 case "kcp":

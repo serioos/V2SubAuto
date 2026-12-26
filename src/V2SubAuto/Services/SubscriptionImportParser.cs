@@ -176,7 +176,19 @@ namespace V2SubAuto.Services
                 var hostPart = uri.HostNameType == UriHostNameType.IPv6
                     ? $"[{uri.Host.ToLowerInvariant()}]"
                     : uri.Host.ToLowerInvariant();
-                return $"{uri.Scheme.ToLowerInvariant()}://{userInfoPart}{hostPart}{portPart}{uri.PathAndQuery}";
+                var pathAndQuery = uri.PathAndQuery;
+                if (string.Equals(uri.Host, "raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase))
+                {
+                    var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                    if (segments.Length >= 5 &&
+                        string.Equals(segments[2], "refs", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(segments[3], "heads", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var canonicalPath = "/" + segments[0] + "/" + segments[1] + "/" + string.Join('/', segments.Skip(4));
+                        pathAndQuery = canonicalPath + uri.Query;
+                    }
+                }
+                return $"{uri.Scheme.ToLowerInvariant()}://{userInfoPart}{hostPart}{portPart}{pathAndQuery}";
             }
 
             return trimmed;
@@ -198,29 +210,38 @@ namespace V2SubAuto.Services
             var portPart = uri.IsDefaultPort ? string.Empty : ":" + uri.Port;
             var hostPart = uri.HostNameType == UriHostNameType.IPv6 ? $"[{uri.Host}]" : uri.Host;
 
-            var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            var safeSegments = new List<string>(segments.Length);
-            bool redactNext = false;
-
-            for (int i = 0; i < segments.Length; i++)
+            string pathPart;
+            if (string.Equals(uri.Host, "raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase))
             {
-                var seg = segments[i];
-                if (redactNext || IsLikelySecretSegment(seg))
+                // Public GitHub raw paths (owner/repo/branch/file) are not secrets; query parameters (?token=...) are still redacted below.
+                pathPart = uri.AbsolutePath == "/" ? string.Empty : uri.AbsolutePath;
+            }
+            else
+            {
+                var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                var safeSegments = new List<string>(segments.Length);
+                bool redactNext = false;
+
+                for (int i = 0; i < segments.Length; i++)
                 {
-                    safeSegments.Add("***");
-                    redactNext = SensitiveSegmentKeywords.Contains(seg);
-                }
-                else
-                {
-                    safeSegments.Add(seg);
-                    if (SensitiveSegmentKeywords.Contains(seg))
+                    var seg = segments[i];
+                    if (redactNext || IsLikelySecretSegment(seg))
                     {
-                        redactNext = true;
+                        safeSegments.Add("***");
+                        redactNext = SensitiveSegmentKeywords.Contains(seg);
+                    }
+                    else
+                    {
+                        safeSegments.Add(seg);
+                        if (SensitiveSegmentKeywords.Contains(seg))
+                        {
+                            redactNext = true;
+                        }
                     }
                 }
-            }
 
-            var pathPart = safeSegments.Count > 0 ? "/" + string.Join('/', safeSegments) : string.Empty;
+                pathPart = safeSegments.Count > 0 ? "/" + string.Join('/', safeSegments) : string.Empty;
+            }
             var queryIndicator = !string.IsNullOrEmpty(uri.Query) ? "?***" : string.Empty;
             return $"{uri.Scheme.ToLowerInvariant()}://{hostPart}{portPart}{pathPart}{queryIndicator}";
         }
@@ -242,18 +263,23 @@ namespace V2SubAuto.Services
                 return true;
             }
 
-            // Mask long token-like hex, base64url, or UUID segments (excluding common filenames with short extensions)
-            if (segment.Length >= 16 && !segment.Contains('.'))
+            // Mask long token-like hex, base64url, or UUID segments (excluding common filenames with extensions or readable slugs)
+            if (segment.Length >= 16 && !segment.Contains('.') && !segment.Contains('%'))
             {
+                if (Guid.TryParse(segment, out _))
+                    return true;
+
+                int hyphenCount = 0;
                 bool hasDigit = false;
                 bool hasLetter = false;
                 foreach (char c in segment)
                 {
-                    if (char.IsDigit(c)) hasDigit = true;
+                    if (c == '-') hyphenCount++;
+                    else if (char.IsDigit(c)) hasDigit = true;
                     else if (char.IsLetter(c)) hasLetter = true;
                 }
 
-                if (hasDigit && hasLetter)
+                if (hasDigit && hasLetter && (hyphenCount <= 1 || segment.Length >= 28))
                     return true;
             }
 
@@ -293,7 +319,12 @@ namespace V2SubAuto.Services
                 return $"Subscription {fallbackIndex}";
 
             if (candidate.Length > MaxNameLength)
-                candidate = candidate.Substring(0, MaxNameLength - 1).TrimEnd() + "…";
+            {
+                if (candidate.EndsWith(')') && candidate.Contains('('))
+                    candidate = candidate.Substring(0, MaxNameLength - 2).TrimEnd() + "…)";
+                else
+                    candidate = candidate.Substring(0, MaxNameLength - 1).TrimEnd() + "…";
+            }
 
             return candidate;
         }

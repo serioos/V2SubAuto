@@ -34,6 +34,17 @@ namespace V2SubAuto.Services
         [GeneratedRegex(@"(outbound|endpoint|inbound)\[(\d+)\]", RegexOptions.IgnoreCase)]
         private static partial Regex BadNodeIndexRegex();
 
+        [GeneratedRegex(@"\[[^\]]*test_(?:Xray|SingBox)_[0-9a-f]+\.json\]", RegexOptions.IgnoreCase)]
+        private static partial Regex TempConfigPathRegex();
+
+        private static string NormalizeBatchErrorKey(string firstLine)
+        {
+            var normalized = TempConfigPathRegex().Replace(firstLine, "[config]");
+            normalized = BadNodeTagRegex().Replace(normalized, "proxy#");
+            normalized = BadNodeIndexRegex().Replace(normalized, "$1[#]");
+            return normalized;
+        }
+
         public SpeedtestEngine(CoreProcessRunner runner, SettingsService settingsService)
         {
             _runner = runner;
@@ -337,7 +348,8 @@ namespace V2SubAuto.Services
                         if (!string.IsNullOrWhiteSpace(err))
                         {
                             var firstLine = err.Split('\n')[0].Trim();
-                            if (loggedBatchErrors.AddOrUpdate(firstLine, 1, (_, count) => count + 1) == 1)
+                            var errorKey = NormalizeBatchErrorKey(firstLine);
+                            if (loggedBatchErrors.AddOrUpdate(errorKey, 1, (_, count) => count + 1) == 1)
                             {
                                 log($"{coreType} batch ({testable.Count} nodes) failed to start: {firstLine}");
                             }
@@ -528,7 +540,8 @@ namespace V2SubAuto.Services
                             if (!string.IsNullOrWhiteSpace(err))
                             {
                                 var firstLine = err.Split('\n')[0].Trim();
-                                if (loggedBatchErrors.AddOrUpdate(firstLine, 1, (_, count) => count + 1) == 1)
+                                var errorKey = NormalizeBatchErrorKey(firstLine);
+                                if (loggedBatchErrors.AddOrUpdate(errorKey, 1, (_, count) => count + 1) == 1)
                                 {
                                     log($"{coreType} speedtest batch ({testable.Count} nodes) failed to start: {firstLine}");
                                 }

@@ -43,6 +43,12 @@ namespace V2SubAuto.Services
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         };
 
+        private static readonly JsonDocumentOptions LenientJsonDocOptions = new()
+        {
+            AllowTrailingCommas = true,
+            CommentHandling = JsonCommentHandling.Skip
+        };
+
         public static List<ProxyNode> ParseSubscriptionContent(string rawText, string sourceName)
             => ParseSubscriptionContentWithDiagnostics(rawText, sourceName).Nodes;
 
@@ -80,7 +86,7 @@ namespace V2SubAuto.Services
             {
                 lineNumber++;
                 var line = rawLine.TrimStart('\uFEFF').Trim();
-                if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
+                if (string.IsNullOrEmpty(line) || line.StartsWith('#') || line.StartsWith("//", StringComparison.Ordinal))
                     continue;
 
                 var (node, reason, schemeHint) = ParseSingleUriDetailed(line, sourceName);
@@ -172,7 +178,9 @@ namespace V2SubAuto.Services
                     var node = ParseTuic(uri, sourceName);
                     return node != null ? (node, UriParseFailureReason.None, "tuic") : (null, UriParseFailureReason.InvalidUri, "tuic");
                 }
-                if (uri.StartsWith("socks://", StringComparison.OrdinalIgnoreCase))
+                if (uri.StartsWith("socks://", StringComparison.OrdinalIgnoreCase) ||
+                    uri.StartsWith("socks5://", StringComparison.OrdinalIgnoreCase) ||
+                    uri.StartsWith("socks5h://", StringComparison.OrdinalIgnoreCase))
                 {
                     var node = ParseSocks(uri, sourceName);
                     return node != null ? (node, UriParseFailureReason.None, "socks") : (null, UriParseFailureReason.InvalidUri, "socks");
@@ -221,9 +229,21 @@ namespace V2SubAuto.Services
 
             var jsonStr = TryDecodeBase64(payload);
             if (string.IsNullOrWhiteSpace(jsonStr))
+            {
+                var unescaped = SafeUnescape(payload);
+                if (!string.Equals(unescaped, payload, StringComparison.Ordinal))
+                    jsonStr = TryDecodeBase64(unescaped);
+            }
+            if (string.IsNullOrWhiteSpace(jsonStr))
+            {
+                var qIdx = payload.IndexOf('?');
+                if (qIdx > 0)
+                    jsonStr = TryDecodeBase64(SafeUnescape(payload[..qIdx]));
+            }
+            if (string.IsNullOrWhiteSpace(jsonStr))
                 return null;
 
-            using var doc = JsonDocument.Parse(jsonStr);
+            using var doc = JsonDocument.Parse(jsonStr, LenientJsonDocOptions);
             var root = doc.RootElement;
 
             var address = UnwrapIpv6(GetJsonString(root, "add").Trim());
@@ -415,12 +435,15 @@ namespace V2SubAuto.Services
                 method = userInfoPart[..colon];
                 password = userInfoPart[(colon + 1)..];
 
+                var pathSlash = hostPortPart.IndexOf('/');
+                if (pathSlash >= 0) hostPortPart = hostPortPart[..pathSlash];
                 if (!TrySplitHostPort(hostPortPart, out host, out port))
                     return null;
             }
             else
             {
-                var decoded = TryDecodeBase64(body);
+                var trimmedBody = body.Trim().TrimEnd('/');
+                var decoded = TryDecodeBase64(trimmedBody) ?? TryDecodeBase64(SafeUnescape(trimmedBody));
                 if (string.IsNullOrWhiteSpace(decoded)) return null;
                 var decHash = decoded.IndexOf('#');
                 if (decHash >= 0)
@@ -546,7 +569,13 @@ namespace V2SubAuto.Services
 
         private static ProxyNode? ParseSocks(string rawUri, string sourceName)
         {
-            if (!TrySplitProxyUri(rawUri, "socks://", defaultPort: 0, out var rawUserInfo, out var host, out var port, out _, out var fragment))
+            var schemePrefix = rawUri.StartsWith("socks5h://", StringComparison.OrdinalIgnoreCase)
+                ? "socks5h://"
+                : rawUri.StartsWith("socks5://", StringComparison.OrdinalIgnoreCase)
+                    ? "socks5://"
+                    : "socks://";
+
+            if (!TrySplitProxyUri(rawUri, schemePrefix, defaultPort: 0, out var rawUserInfo, out var host, out var port, out _, out var fragment))
                 return null;
 
             var cleanHost = UnwrapIpv6(host);
@@ -898,6 +927,8 @@ namespace V2SubAuto.Services
                 || text.Contains("hysteria2://", StringComparison.OrdinalIgnoreCase)
                 || text.Contains("tuic://", StringComparison.OrdinalIgnoreCase)
                 || text.Contains("socks://", StringComparison.OrdinalIgnoreCase)
+                || text.Contains("socks5://", StringComparison.OrdinalIgnoreCase)
+                || text.Contains("socks5h://", StringComparison.OrdinalIgnoreCase)
                 || text.Contains("wireguard://", StringComparison.OrdinalIgnoreCase)
                 || text.Contains("anytls://", StringComparison.OrdinalIgnoreCase))
             {
@@ -917,7 +948,7 @@ namespace V2SubAuto.Services
             return false;
         }
 
-        private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        private static readonly UTF8Encoding LenientUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false);
         private static readonly Regex TrailingMetricTagRegex = new(@"(?:\s*\[(?:tcp:\d+ms|\d+ms|\d+(?:\.\d+)?MB/s(?:\s*\|\s*\d+ms)?)\])+$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         private static string StripTrailingMetricTags(string? remark)
@@ -1037,7 +1068,7 @@ namespace V2SubAuto.Services
                 if (!Convert.TryFromBase64Chars(charBuf.AsSpan(0, len), byteBuf, out int bytesWritten))
                     return null;
 
-                return StrictUtf8.GetString(byteBuf, 0, bytesWritten);
+                return LenientUtf8.GetString(byteBuf, 0, bytesWritten);
             }
             catch
             {
