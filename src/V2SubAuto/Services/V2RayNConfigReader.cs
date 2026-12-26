@@ -926,6 +926,40 @@ namespace V2SubAuto.Services
             }
         }
 
+        private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+        {
+            if (obj.ValueKind == JsonValueKind.Object)
+            {
+                if (obj.TryGetProperty(name, out value))
+                    return true;
+                foreach (var prop in obj.EnumerateObject())
+                {
+                    if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        value = prop.Value;
+                        return true;
+                    }
+                }
+            }
+            value = default;
+            return false;
+        }
+
+        private static string GetJsonString(JsonElement obj, string name)
+        {
+            if (!TryGetPropertyIgnoreCase(obj, name, out var val))
+                return string.Empty;
+            return val.ValueKind switch
+            {
+                JsonValueKind.String => val.GetString() ?? string.Empty,
+                JsonValueKind.Number => val.GetRawText(),
+                JsonValueKind.True => "true",
+                JsonValueKind.False => "false",
+                JsonValueKind.Object or JsonValueKind.Array => val.GetRawText(),
+                _ => string.Empty
+            };
+        }
+
         private static string GetJsonString(Dictionary<string, string>? map, string name)
         {
             return map != null && map.TryGetValue(name, out var val) ? val : string.Empty;

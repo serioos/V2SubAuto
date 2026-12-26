@@ -1036,10 +1036,10 @@ namespace V2SubAuto.Services
             else if (string.Equals(n.StreamSecurity, "tls", StringComparison.OrdinalIgnoreCase))
             {
                 stream["security"] = "tls";
-                var fallbackHost = FirstHost(n.Host);
+                var tlsFallbackHost = FirstHost(n.Host);
                 var tls = new JsonObject
                 {
-                    ["serverName"] = !string.IsNullOrEmpty(n.Sni) ? n.Sni : (!string.IsNullOrEmpty(fallbackHost) ? fallbackHost : n.Address)
+                    ["serverName"] = !string.IsNullOrEmpty(n.Sni) ? n.Sni : (!string.IsNullOrEmpty(tlsFallbackHost) ? tlsFallbackHost : n.Address)
                 };
                 // Note: Xray-core v26.2.6+ removed tlsSettings.allowInsecure and fails to start if present.
                 // Insecure TLS nodes are routed to sing-box when AllowInsecureAndUnencrypted is enabled.
