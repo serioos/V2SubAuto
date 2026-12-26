@@ -43,13 +43,14 @@ namespace V2SubAuto.Services
 
         private AppSettings _settings;
         private PipelineSnapshot _snapshot = new();
-        private IReadOnlyList<ProxyNode> _survivingNodes = Array.Empty<ProxyNode>();
+        private IReadOnlyList<SurvivingNodeSummary> _survivingNodes = Array.Empty<SurvivingNodeSummary>();
+        private volatile bool _hasLazyCachedNodes;
         private ActiveRunStage _activeStage = ActiveRunStage.None;
         private IReadOnlyList<ProxyNode>? _activeRunNodes;
         private AppSettings? _activeRunSettings;
 
         public event Action<PipelineSnapshot>? OnSnapshotChanged;
-        public event Action<IReadOnlyList<ProxyNode>>? OnSurvivingNodesChanged;
+        public event Action<IReadOnlyList<SurvivingNodeSummary>>? OnSurvivingNodesChanged;
         public event Action<string>? OnLog;
 
         public PipelineSnapshot CurrentSnapshot
@@ -60,7 +61,42 @@ namespace V2SubAuto.Services
             }
         }
 
-        public IReadOnlyList<ProxyNode> SurvivingNodes => Volatile.Read(ref _survivingNodes);
+        public IReadOnlyList<SurvivingNodeSummary> SurvivingNodes => Volatile.Read(ref _survivingNodes);
+
+        /// <summary>
+        /// Returns surviving node summaries, lazily parsing the cached subscription payload
+        /// only when the Dashboard UI is actually opened.
+        /// </summary>
+        public IReadOnlyList<SurvivingNodeSummary> GetOrLoadSurvivingNodes()
+        {
+            var current = Volatile.Read(ref _survivingNodes);
+            if (current.Count > 0 || !_hasLazyCachedNodes)
+                return current;
+
+            lock (_publishLock)
+            {
+                current = Volatile.Read(ref _survivingNodes);
+                if (current.Count > 0 || !_hasLazyCachedNodes)
+                    return current;
+
+                var raw = _server.GetRawContent();
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    var parsed = NodeParser.ParseSubscriptionContent(raw, "Cached");
+                    var summaries = new SurvivingNodeSummary[parsed.Count];
+                    for (int i = 0; i < parsed.Count; i++)
+                    {
+                        summaries[i] = SurvivingNodeSummary.FromNode(parsed[i]);
+                    }
+                    Volatile.Write(ref _survivingNodes, summaries);
+                    _hasLazyCachedNodes = false;
+                    return summaries;
+                }
+
+                _hasLazyCachedNodes = false;
+                return current;
+            }
+        }
 
         public PipelineOrchestrator(
             AppSettings settings,
@@ -76,11 +112,16 @@ namespace V2SubAuto.Services
             _runner = runner;
         }
 
-        public void InitializeCachedState(int servingCount, DateTime? lastCompletedUtc, IReadOnlyList<ProxyNode>? cachedNodes = null)
+        public void InitializeCachedState(int servingCount, DateTime? lastCompletedUtc, IReadOnlyList<SurvivingNodeSummary>? cachedNodes = null)
         {
             if (cachedNodes != null && cachedNodes.Count > 0)
             {
                 Volatile.Write(ref _survivingNodes, cachedNodes);
+                _hasLazyCachedNodes = false;
+            }
+            else if (servingCount > 0)
+            {
+                _hasLazyCachedNodes = true;
             }
 
             UpdateSnapshot(prev => prev with
@@ -341,7 +382,8 @@ namespace V2SubAuto.Services
                 int unencryptedSkipped = !s.AllowInsecureAndUnencrypted
                     ? current.Count(CoreConfigGenerator.IsUnencryptedVlessOrTrojan)
                     : 0;
-                current = current.Where(n => CoreConfigGenerator.IsStructurallyValid(n, s.AllowInsecureAndUnencrypted)).ToList();
+                bool singboxAvailable = File.Exists(_settingsService.ResolvePath(s.SingboxExecutablePath));
+                current = current.Where(n => CoreConfigGenerator.IsStructurallyValid(n, s.AllowInsecureAndUnencrypted, singboxAvailable)).ToList();
                 if (current.Count < preFilterCount)
                 {
                     var extra = unencryptedSkipped > 0
@@ -513,6 +555,7 @@ namespace V2SubAuto.Services
             {
                 SetActiveRunState(ActiveRunStage.None, null, null);
                 _runner.CleanupTempDirectory();
+                MemoryTrimmer.ScheduleTrim(750);
                 lock (_stateLock)
                 {
                     if (ReferenceEquals(_currentRunCts, runCts))
@@ -875,7 +918,11 @@ namespace V2SubAuto.Services
         {
             var lines = surviving.Select(n => NodeParser.FormatExportUri(n, settings.AppendMetricsToRemarks));
             var rawPayload = string.Join("\n", lines);
-            var base64Payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(rawPayload));
+            var summaries = new SurvivingNodeSummary[surviving.Count];
+            for (int i = 0; i < surviving.Count; i++)
+            {
+                summaries[i] = SurvivingNodeSummary.FromNode(surviving[i]);
+            }
 
             lock (_publishLock)
             {
@@ -888,15 +935,16 @@ namespace V2SubAuto.Services
                     }
                 }
 
-                Volatile.Write(ref _survivingNodes, surviving);
+                _hasLazyCachedNodes = false;
+                Volatile.Write(ref _survivingNodes, summaries);
                 UpdateSnapshot(prev => prev with { FinalSurvivingCount = surviving.Count });
 
-                _server.UpdatePayload(rawPayload, base64Payload, surviving.Count, DateTime.UtcNow);
-                _settingsService.SaveLastSubscription(rawPayload, base64Payload);
-
-                OnSurvivingNodesChanged?.Invoke(surviving);
-                return true;
+                _server.UpdatePayload(rawPayload, surviving.Count, DateTime.UtcNow);
+                _settingsService.SaveLastSubscription(rawPayload);
             }
+
+            OnSurvivingNodesChanged?.Invoke(summaries);
+            return true;
         }
 
         private void UpdateStage(string stage, string detail, double percent)

@@ -8,7 +8,7 @@
         WindowStartupLocation="CenterOwner"
         Background="{StaticResource BgMain}"
         Foreground="{StaticResource TextPrimary}"
-        FontFamily="Segoe UI Variable, Segoe UI, sans-serif">
+        FontFamily="Segoe UI Variable, Segoe UI">
 
     <Border Margin="16" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="18">
         <StackPanel>
@@ -105,7 +105,8 @@
                             Margin="0,0,8,0"
                             IsCancel="True"
                             Click="BtnCancel_Click"/>
-                    <Button Content="Save &amp; Share"
+                    <Button x:Name="BtnSave"
+                            Content="Save &amp; Share"
                             Style="{StaticResource PrimaryButton}"
                             IsDefault="True"
                             Click="BtnSave_Click"/>

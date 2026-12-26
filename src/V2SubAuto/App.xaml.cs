@@ -1,10 +1,10 @@
 using System;
-using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -28,6 +28,7 @@ namespace V2SubAuto
         private Font? _trayOpenFont;
         private Icon? _generatedIcon;
 
+        private AppLogBuffer _logBuffer = null!;
         private SettingsService _settingsService = null!;
         private AppSettings _settings = null!;
         private CoreProcessRunner _coreRunner = null!;
@@ -35,7 +36,7 @@ namespace V2SubAuto
         private LocalSubscriptionServer _localServer = null!;
         private V2RayNShareService _shareService = null!;
         private PipelineOrchestrator _orchestrator = null!;
-        private MainWindow _mainWindow = null!;
+        private MainWindow? _mainWindow;
 
         private bool _isExiting;
 
@@ -47,8 +48,15 @@ namespace V2SubAuto
             AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
             TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
-            // Per-path mutex aligns with AutoStartupService's per-path portable registration
-            var mutexName = $"V2SubAuto_SingleInstance_{AutoStartupService.GetRegistryValueName()}";
+            _logBuffer = new AppLogBuffer();
+            _settingsService = new SettingsService();
+
+            // Scope single-instance mutex to resolved DataDirectory so two copies sharing %LOCALAPPDATA% never collide on settings or ports
+            var normalizedDataDir = Path.GetFullPath(_settingsService.DataDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                .ToUpperInvariant();
+            var dataDirHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalizedDataDir)))[..16];
+            var mutexName = $"V2SubAuto_SingleInstance_{dataDirHash}";
             _singleInstanceMutex = new Mutex(true, mutexName, out bool createdNew);
             if (!createdNew)
             {
@@ -66,53 +74,40 @@ namespace V2SubAuto
             bool isAutoStartArg = e.Args.Any(a =>
                 a.Equals("--autostart", StringComparison.OrdinalIgnoreCase) ||
                 a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
-
-            _settingsService = new SettingsService();
             _settings = _settingsService.Load();
 
             // Sync Windows 11 auto-startup registry entry with settings
             bool autoStartApplied = AutoStartupService.Apply(_settings.AutoStartWithWindows, out var autoStartError);
 
             _coreRunner = new CoreProcessRunner(_settingsService.DataDirectory);
+            _coreRunner.OnWarning += msg => _logBuffer.AddWarning(msg);
+
             _speedtestEngine = new SpeedtestEngine(_coreRunner, _settingsService);
             _localServer = new LocalSubscriptionServer();
+            _localServer.OnLog += msg => _logBuffer.AddTimestamped(msg);
 
             // Pre-load last good subscription so V2RayN can fetch immediately after boot
+            // without eagerly parsing ProxyNode objects until the Dashboard window is opened.
             int cachedCount = 0;
             DateTime? cachedTimestamp = null;
-            List<ProxyNode>? cachedNodes = null;
             var (cachedRaw, cachedB64) = _settingsService.LoadLastSubscription();
 
-            // Reconcile partially written cache files if one exists without the other
             if (string.IsNullOrWhiteSpace(cachedRaw) && !string.IsNullOrWhiteSpace(cachedB64))
             {
                 cachedRaw = NodeParser.TryDecodeBase64(cachedB64) ?? string.Empty;
             }
-            else if (!string.IsNullOrWhiteSpace(cachedRaw) && string.IsNullOrWhiteSpace(cachedB64))
-            {
-                cachedB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(cachedRaw));
-            }
 
-            if (!string.IsNullOrWhiteSpace(cachedRaw) && !string.IsNullOrWhiteSpace(cachedB64))
+            if (!string.IsNullOrWhiteSpace(cachedRaw))
             {
-                cachedNodes = NodeParser.ParseSubscriptionContent(cachedRaw, "Cached");
-                cachedCount = cachedNodes.Count > 0
-                    ? cachedNodes.Count
-                    : cachedRaw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Length;
-
-                cachedTimestamp = File.Exists(_settingsService.LastSubBase64Path)
-                    ? File.GetLastWriteTimeUtc(_settingsService.LastSubBase64Path)
-                    : (File.Exists(_settingsService.LastSubRawPath)
-                        ? File.GetLastWriteTimeUtc(_settingsService.LastSubRawPath)
+                cachedCount = CountNonEmptyLines(cachedRaw);
+                cachedTimestamp = File.Exists(_settingsService.LastSubRawPath)
+                    ? File.GetLastWriteTimeUtc(_settingsService.LastSubRawPath)
+                    : (File.Exists(_settingsService.LastSubBase64Path)
+                        ? File.GetLastWriteTimeUtc(_settingsService.LastSubBase64Path)
                         : DateTime.UtcNow);
 
-                _localServer.UpdatePayload(cachedRaw, cachedB64, cachedCount, cachedTimestamp.Value);
+                _localServer.UpdatePayload(cachedRaw, cachedCount, cachedTimestamp.Value);
             }
-
-            var startupLogs = new List<string>();
-            Action<string> captureLocalLog = msg => startupLogs.Add($"[{DateTime.Now:HH:mm:ss}] {msg}");
-            Action<string> captureShareLog = msg => startupLogs.Add(msg);
-            _localServer.OnLog += captureLocalLog;
 
             bool requireToken = !_settings.UseLegacyUnauthenticatedUrls;
             bool serverStarted = _localServer.Start(
@@ -122,7 +117,7 @@ namespace V2SubAuto
                 requireToken);
 
             _shareService = new V2RayNShareService();
-            _shareService.OnLog += captureShareLog;
+            _shareService.OnLog += msg => _logBuffer.AddRaw(msg);
             bool shareServerStarted = _shareService.ApplyConfiguration(
                 _settings.V2RayNConfigFolder,
                 _settings.V2RayNSubscriptionGroup,
@@ -131,55 +126,38 @@ namespace V2SubAuto
                 _settings.ShareServerAccessToken,
                 requireToken);
 
-            _localServer.OnLog -= captureLocalLog;
-            _shareService.OnLog -= captureShareLog;
-
             _orchestrator = new PipelineOrchestrator(
                 _settings,
                 _settingsService,
                 _speedtestEngine,
                 _localServer,
                 _coreRunner);
+            _orchestrator.OnLog += msg => _logBuffer.AddRaw(msg);
 
             if (cachedCount > 0)
             {
-                _orchestrator.InitializeCachedState(cachedCount, cachedTimestamp, cachedNodes);
-            }
-
-            _mainWindow = new MainWindow(
-                _settings,
-                _settingsService,
-                _localServer,
-                _shareService,
-                _orchestrator,
-                RequestExit);
-
-            foreach (var entry in startupLogs)
-            {
-                _mainWindow.LogRaw(entry);
+                _orchestrator.InitializeCachedState(cachedCount, cachedTimestamp);
             }
 
             SetupTrayIcon(cachedCount);
 
-            _coreRunner.OnWarning += msg => _mainWindow?.LogWarning(msg);
-
             if (!autoStartApplied)
             {
                 var detail = string.IsNullOrWhiteSpace(autoStartError) ? string.Empty : $" ({autoStartError})";
-                _mainWindow.LogWarning($"Could not update Windows auto-startup registry entry{detail}.");
+                _logBuffer.AddWarning($"Could not update Windows auto-startup registry entry{detail}.");
             }
 
             if (!serverStarted)
             {
                 var msg = $"Subscription server could not bind to port {_settings.LocalServerPort}. Change the port in Settings and save.";
-                _mainWindow.LogWarning(msg);
+                _logBuffer.AddWarning(msg);
                 _trayIcon?.ShowBalloonTip(4000, "V2SubAuto — Port Bind Error", msg, System.Windows.Forms.ToolTipIcon.Warning);
             }
 
             if (!shareServerStarted)
             {
                 var msg = $"Share URL server could not bind to port {_settings.ShareServerPort}. Click Configure... next to Share URL to choose another port.";
-                _mainWindow.LogWarning(msg);
+                _logBuffer.AddWarning(msg);
             }
 
             _orchestrator.OnSnapshotChanged += snapshot =>
@@ -196,7 +174,7 @@ namespace V2SubAuto
                 });
             };
 
-            // Show window unless started via Windows boot or configured to start minimized
+            // Only instantiate MainWindow if starting visible; otherwise stay ultra-lightweight in the system tray
             if (!isAutoStartArg && !_settings.StartMinimizedToTray)
             {
                 ShowMainWindow();
@@ -208,6 +186,34 @@ namespace V2SubAuto
             {
                 _ = Task.Run(() => _orchestrator.RunPipelineAsync());
             }
+            else
+            {
+                MemoryTrimmer.ScheduleTrim(1500);
+            }
+        }
+
+        private static int CountNonEmptyLines(string text)
+        {
+            int count = 0;
+            bool inLine = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '\r' || c == '\n')
+                {
+                    if (inLine)
+                    {
+                        count++;
+                        inLine = false;
+                    }
+                }
+                else if (!char.IsWhiteSpace(c))
+                {
+                    inLine = true;
+                }
+            }
+            if (inLine) count++;
+            return count;
         }
 
         private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
@@ -217,7 +223,7 @@ namespace V2SubAuto
 
             try
             {
-                _mainWindow?.LogWarning($"Unexpected UI error: {e.Exception.Message}");
+                _logBuffer?.AddWarning($"Unexpected UI error: {e.Exception.Message}");
             }
             catch { }
 
@@ -234,7 +240,7 @@ namespace V2SubAuto
             try
             {
                 var msg = e.ExceptionObject is Exception ex ? ex.Message : e.ExceptionObject?.ToString() ?? "Unknown error";
-                _mainWindow?.LogWarning($"Unhandled background error: {msg}");
+                _logBuffer?.AddWarning($"Unhandled background error: {msg}");
             }
             catch { }
         }
@@ -244,7 +250,7 @@ namespace V2SubAuto
             if (_isExiting) return;
             try
             {
-                _mainWindow?.LogWarning($"Unobserved task error: {e.Exception.GetBaseException().Message}");
+                _logBuffer?.AddWarning($"Unobserved task error: {e.Exception.GetBaseException().Message}");
             }
             catch { }
             e.SetObserved();
@@ -288,7 +294,7 @@ namespace V2SubAuto
                 catch { }
             });
 
-            var copyLanUrlItem = new System.Windows.Forms.ToolStripMenuItem("Copy LAN Subscription URL");
+            var copyLanUrlItem = new System.Windows.Forms.ToolStripMenuItem("Copy Sub URL");
             copyLanUrlItem.Click += (_, _) => Dispatcher.BeginInvoke(() =>
             {
                 try
@@ -339,6 +345,20 @@ namespace V2SubAuto
         private void ShowMainWindow()
         {
             if (_isExiting) return;
+
+            if (_mainWindow == null)
+            {
+                _mainWindow = new MainWindow(
+                    _settings,
+                    _settingsService,
+                    _localServer,
+                    _shareService,
+                    _orchestrator,
+                    _logBuffer,
+                    RequestExit);
+                _mainWindow.Closed += OnMainWindowClosed;
+            }
+
             if (!_mainWindow.IsVisible)
             {
                 _mainWindow.Show();
@@ -350,12 +370,48 @@ namespace V2SubAuto
             _mainWindow.Activate();
         }
 
+        private void OnMainWindowClosed(object? sender, EventArgs e)
+        {
+            if (sender is MainWindow w)
+            {
+                w.Closed -= OnMainWindowClosed;
+                if (ReferenceEquals(_mainWindow, w))
+                {
+                    _mainWindow = null;
+                }
+            }
+
+            if (!_isExiting)
+            {
+                // Release WPF visual tree, DataGrid containers, and D3D/MIL render surfaces back to Windows
+                MemoryTrimmer.ScheduleTrim(500);
+            }
+        }
+
         private void RequestExit()
         {
             if (_isExiting) return;
             _isExiting = true;
 
+            // Close MainWindow first while services are still alive so pending subscription edits commit cleanly
+            if (_mainWindow != null)
+            {
+                _mainWindow.Closed -= OnMainWindowClosed;
+                _mainWindow.AllowClose();
+                try { _mainWindow.Close(); } catch { }
+                _mainWindow = null;
+            }
+
+            try { MemoryTrimmer.Shutdown(); } catch { }
             try { _orchestrator.CancelCurrentRun(); } catch { }
+            // Wait briefly off-dispatcher for any active pipeline run to unwind before disposing core runner & cleaning temp files
+            try
+            {
+                var pauseLock = Task.Run(() => _orchestrator.TryPauseForCoreUpdateAsync(TimeSpan.FromSeconds(2))).GetAwaiter().GetResult();
+                pauseLock?.Dispose();
+            }
+            catch { }
+
             try { _orchestrator.Dispose(); } catch { }
             try { _localServer.Dispose(); } catch { }
             try { _shareService?.Dispose(); } catch { }
@@ -378,9 +434,6 @@ namespace V2SubAuto
 
             _generatedIcon?.Dispose();
             _generatedIcon = null;
-
-            _mainWindow.AllowClose();
-            _mainWindow.Close();
 
             try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
             _singleInstanceMutex?.Dispose();

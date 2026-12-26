@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using V2SubAuto.Models;
 
 namespace V2SubAuto.Services
@@ -24,20 +25,23 @@ namespace V2SubAuto.Services
             var allocated = new List<int>(count);
             if (count <= 0) return allocated;
 
+            var osUsed = new HashSet<int>();
+            try
+            {
+                var props = IPGlobalProperties.GetIPGlobalProperties();
+                foreach (var ep in props.GetActiveTcpListeners()) osUsed.Add(ep.Port);
+                foreach (var ep in props.GetActiveUdpListeners()) osUsed.Add(ep.Port);
+                foreach (var conn in props.GetActiveTcpConnections()) osUsed.Add(conn.LocalEndPoint.Port);
+            }
+            catch
+            {
+                // Ignore OS query errors and rely on leased set + cursor
+            }
+
             lock (LockObj)
             {
-                var used = new HashSet<int>(LeasedPorts);
-                try
-                {
-                    var props = IPGlobalProperties.GetIPGlobalProperties();
-                    foreach (var ep in props.GetActiveTcpListeners()) used.Add(ep.Port);
-                    foreach (var ep in props.GetActiveUdpListeners()) used.Add(ep.Port);
-                    foreach (var conn in props.GetActiveTcpConnections()) used.Add(conn.LocalEndPoint.Port);
-                }
-                catch
-                {
-                    // Ignore OS query errors and rely on leased set + cursor
-                }
+                var used = osUsed;
+                used.UnionWith(LeasedPorts);
 
                 int rangeSize = MaxPort - MinPort + 1;
                 int attempts = 0;
@@ -274,7 +278,7 @@ namespace V2SubAuto.Services
         /// Zero-allocation structural validation used before Tcping so malformed (or disallowed unencrypted)
         /// nodes never waste sockets or crash core batches.
         /// </summary>
-        public static bool IsStructurallyValid(ProxyNode n, bool allowInsecureAndUnencrypted = false)
+        public static bool IsStructurallyValid(ProxyNode n, bool allowInsecureAndUnencrypted = false, bool singboxAvailable = true)
         {
             if (string.IsNullOrWhiteSpace(n.Address) || n.Port <= 0 || n.Port > 65535)
                 return false;
@@ -282,7 +286,7 @@ namespace V2SubAuto.Services
             if (!allowInsecureAndUnencrypted && IsUnencryptedVlessOrTrojan(n))
                 return false;
 
-            var engine = ResolveCoreEngine(n, allowInsecureAndUnencrypted);
+            var engine = ResolveCoreEngine(n, allowInsecureAndUnencrypted, singboxAvailable);
             if (engine == CoreEngineType.Xray)
             {
                 switch (n.Protocol)
@@ -308,6 +312,7 @@ namespace V2SubAuto.Services
                         return true;
 
                     case ProxyProtocol.Socks:
+                    case ProxyProtocol.Http:
                         return true;
 
                     default:
@@ -333,6 +338,9 @@ namespace V2SubAuto.Services
 
                     case ProxyProtocol.WireGuard:
                         return IsValidWgKey(n.Password) && IsValidWgKey(n.PublicKey);
+
+                    case ProxyProtocol.AnyTls:
+                        return !string.IsNullOrWhiteSpace(n.Password);
 
                     default:
                         return false;
@@ -807,6 +815,7 @@ namespace V2SubAuto.Services
 
             var targetAddr = overrideAddress ?? n.Address;
             var targetPort = overridePort ?? n.Port;
+            var relayFallbackHost = overrideAddress != null ? n.Address : null;
 
             switch (n.Protocol)
             {
@@ -814,7 +823,7 @@ namespace V2SubAuto.Services
                 {
                     if (!Guid.TryParse(n.Password, out _))
                         return null;
-                    var stream = BuildXrayStreamSettings(n);
+                    var stream = BuildXrayStreamSettings(n, relayFallbackHost);
                     if (stream == null) return null;
 
                     var sec = ValidVmessSecurity.Contains(n.VmessSecurity) ? n.VmessSecurity : "auto";
@@ -847,7 +856,7 @@ namespace V2SubAuto.Services
                     bool hasTransportSecurity = string.Equals(n.StreamSecurity, "tls", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(n.StreamSecurity, "reality", StringComparison.OrdinalIgnoreCase);
 
-                    var stream = BuildXrayStreamSettings(n);
+                    var stream = BuildXrayStreamSettings(n, relayFallbackHost);
                     if (stream == null) return null;
 
                     var flow = ValidVlessFlows.Contains(n.Flow ?? string.Empty) ? (n.Flow ?? string.Empty) : string.Empty;
@@ -883,7 +892,7 @@ namespace V2SubAuto.Services
                 {
                     if (string.IsNullOrWhiteSpace(n.Password))
                         return null;
-                    var stream = BuildXrayStreamSettings(n);
+                    var stream = BuildXrayStreamSettings(n, relayFallbackHost);
                     if (stream == null) return null;
 
                     return new JsonObject
@@ -945,7 +954,7 @@ namespace V2SubAuto.Services
                 ["address"] = n.Address,
                 ["port"] = n.Port
             };
-            if (!string.IsNullOrEmpty(n.Username))
+            if (!string.IsNullOrEmpty(n.Username) || !string.IsNullOrEmpty(n.Password))
             {
                 settings["user"] = n.Username;
                 settings["pass"] = n.Password;
@@ -989,7 +998,7 @@ namespace V2SubAuto.Services
             };
         }
 
-        private static JsonObject? BuildXrayStreamSettings(ProxyNode n)
+        private static JsonObject? BuildXrayStreamSettings(ProxyNode n, string? fallbackHost = null)
         {
             var net = string.IsNullOrWhiteSpace(n.Network) ? "tcp" : n.Network.ToLowerInvariant();
             if (!ValidXrayNetworks.Contains(net))
@@ -1052,6 +1061,8 @@ namespace V2SubAuto.Services
                 stream["security"] = "none";
             }
 
+            var effectiveHost = !string.IsNullOrEmpty(n.Host) ? n.Host : (fallbackHost ?? string.Empty);
+
             // Transport
             switch (net)
             {
@@ -1061,9 +1072,9 @@ namespace V2SubAuto.Services
                     {
                         ["path"] = string.IsNullOrEmpty(n.Path) ? "/" : n.Path
                     };
-                    if (!string.IsNullOrEmpty(n.Host))
+                    if (!string.IsNullOrEmpty(effectiveHost))
                     {
-                        ws["host"] = n.Host;
+                        ws["host"] = effectiveHost;
                     }
                     stream["wsSettings"] = ws;
                     break;
@@ -1074,7 +1085,7 @@ namespace V2SubAuto.Services
                     {
                         ["path"] = string.IsNullOrEmpty(n.Path) ? "/" : n.Path
                     };
-                    if (!string.IsNullOrEmpty(n.Host)) hu["host"] = n.Host;
+                    if (!string.IsNullOrEmpty(effectiveHost)) hu["host"] = effectiveHost;
                     stream["httpupgradeSettings"] = hu;
                     break;
                 }
@@ -1085,7 +1096,7 @@ namespace V2SubAuto.Services
                     {
                         ["path"] = string.IsNullOrEmpty(n.Path) ? "/" : n.Path
                     };
-                    if (!string.IsNullOrEmpty(n.Host)) xh["host"] = n.Host;
+                    if (!string.IsNullOrEmpty(effectiveHost)) xh["host"] = effectiveHost;
                     if (!string.IsNullOrEmpty(n.XhttpMode) && ValidXhttpModes.Contains(n.XhttpMode))
                         xh["mode"] = n.XhttpMode.ToLowerInvariant();
                     if (!string.IsNullOrWhiteSpace(n.XhttpExtra))
@@ -1120,10 +1131,10 @@ namespace V2SubAuto.Services
                     {
                         ["path"] = string.IsNullOrEmpty(n.Path) ? "/" : n.Path
                     };
-                    if (!string.IsNullOrEmpty(n.Host))
+                    if (!string.IsNullOrEmpty(effectiveHost))
                     {
                         var hosts = new JsonArray();
-                        foreach (var h in n.Host.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        foreach (var h in effectiveHost.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                             hosts.Add(h);
                         h2["host"] = hosts;
                     }
@@ -1334,7 +1345,11 @@ namespace V2SubAuto.Services
                         obj["server_ports"] = serverPorts;
                         if (!string.IsNullOrWhiteSpace(n.Hysteria2HopInterval))
                         {
-                            obj["hop_interval"] = NormalizeHopInterval(n.Hysteria2HopInterval);
+                            var normalizedHop = NormalizeHopInterval(n.Hysteria2HopInterval);
+                            if (normalizedHop != null)
+                            {
+                                obj["hop_interval"] = normalizedHop;
+                            }
                         }
                     }
                     else
@@ -1509,7 +1524,8 @@ namespace V2SubAuto.Services
                         ["type"] = "httpupgrade",
                         ["path"] = string.IsNullOrEmpty(n.Path) ? "/" : n.Path
                     };
-                    if (!string.IsNullOrEmpty(n.Host)) hu["host"] = n.Host;
+                    var huHost = FirstHost(n.Host);
+                    if (!string.IsNullOrEmpty(huHost)) hu["host"] = huHost;
                     return hu;
                 }
                 case "h2":
@@ -1586,12 +1602,16 @@ namespace V2SubAuto.Services
 
             if (trimmed.Contains(','))
             {
-                var nums = trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .Select(s => int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) && v is >= 0 and <= 255 ? (int?)v : null)
-                    .Where(v => v.HasValue)
-                    .Select(v => v!.Value)
-                    .ToArray();
-                return nums.Length == 3 ? nums : null;
+                var parts = trimmed.Split(',', StringSplitOptions.TrimEntries);
+                if (parts.Length != 3) return null;
+                var nums = new int[3];
+                for (int i = 0; i < 3; i++)
+                {
+                    if (!int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) || v < 0 || v > 255)
+                        return null;
+                    nums[i] = v;
+                }
+                return nums;
             }
 
             // Support Base64-encoded 3-byte reserved field
@@ -1675,7 +1695,7 @@ namespace V2SubAuto.Services
             var result = new JsonArray();
             foreach (var token in rawPorts.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
-                int sep = token.IndexOfAny(new[] { '-', ':' });
+                int sep = token.AsSpan().IndexOfAny('-', ':');
                 if (sep > 0)
                 {
                     var left = token[..sep].Trim();
@@ -1697,12 +1717,14 @@ namespace V2SubAuto.Services
             return result.Count > 0 ? result : null;
         }
 
-        private static string NormalizeHopInterval(string rawInterval)
+        private static readonly Regex GoDurationRegex = new(@"^\d+(\.\d+)?(s|m|h)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static string? NormalizeHopInterval(string rawInterval)
         {
             var trimmed = rawInterval.Trim();
             if (int.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out int seconds) && seconds > 0)
                 return $"{seconds}s";
-            return trimmed;
+            return GoDurationRegex.IsMatch(trimmed) ? trimmed : null;
         }
 
         private static bool TryNormalizeSha256PinBase64(string rawPin, out string base64Pin)

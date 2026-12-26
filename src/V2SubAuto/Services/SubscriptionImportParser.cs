@@ -173,7 +173,10 @@ namespace V2SubAuto.Services
                     userInfoPart = $"u:{userInfoHash}@";
                 }
 
-                return $"{uri.Scheme.ToLowerInvariant()}://{userInfoPart}{uri.Host.ToLowerInvariant()}{portPart}{uri.PathAndQuery}{uri.Fragment}";
+                var hostPart = uri.HostNameType == UriHostNameType.IPv6
+                    ? $"[{uri.Host.ToLowerInvariant()}]"
+                    : uri.Host.ToLowerInvariant();
+                return $"{uri.Scheme.ToLowerInvariant()}://{userInfoPart}{hostPart}{portPart}{uri.PathAndQuery}";
             }
 
             return trimmed;
@@ -205,7 +208,7 @@ namespace V2SubAuto.Services
                 if (redactNext || IsLikelySecretSegment(seg))
                 {
                     safeSegments.Add("***");
-                    redactNext = false;
+                    redactNext = SensitiveSegmentKeywords.Contains(seg);
                 }
                 else
                 {

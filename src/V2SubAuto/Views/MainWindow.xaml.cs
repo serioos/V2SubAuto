@@ -34,6 +34,7 @@ namespace V2SubAuto.Views
         private readonly LocalSubscriptionServer _localServer;
         private readonly V2RayNShareService _shareService;
         private readonly PipelineOrchestrator _orchestrator;
+        private readonly AppLogBuffer _appLogBuffer;
         private readonly Action _exitAction;
 
         private readonly ObservableCollection<SubscriptionSource> _subscriptions = new();
@@ -44,9 +45,19 @@ namespace V2SubAuto.Views
         private const int MaxLogLines = 800;
         private const int LogTrimHysteresis = 100;
 
+        // Stored event delegates so MainWindow unsubscribes cleanly on Close and is immediately GC-eligible
+        private readonly Action<string> _onLogAddedHandler;
+        private readonly Action _onLocalNetworkChangedHandler;
+        private readonly Action _onShareStatusChangedHandler;
+        private readonly Action<PipelineSnapshot> _onSnapshotChangedHandler;
+        private readonly Action<IReadOnlyList<SurvivingNodeSummary>> _onSurvivingNodesChangedHandler;
+
         private bool _allowClose;
+        private bool _isClosed;
+        private bool _isDownloadingCores;
         private bool _isCommittingSubEdit;
         private bool _logTrimDeferred;
+        private int _deferredLogLines;
         private bool _subSavePending;
         private bool _subSaveLogPending;
         private bool _isServingSoFar;
@@ -65,6 +76,7 @@ namespace V2SubAuto.Views
             LocalSubscriptionServer localServer,
             V2RayNShareService shareService,
             PipelineOrchestrator orchestrator,
+            AppLogBuffer appLogBuffer,
             Action exitAction)
         {
             InitializeComponent();
@@ -74,6 +86,7 @@ namespace V2SubAuto.Views
             _localServer = localServer;
             _shareService = shareService;
             _orchestrator = orchestrator;
+            _appLogBuffer = appLogBuffer;
             _exitAction = exitAction;
 
             _logFlushTimer = new DispatcherTimer(DispatcherPriority.Background)
@@ -89,21 +102,45 @@ namespace V2SubAuto.Views
             LoadSettingsIntoUi();
             RefreshCoreStatus();
 
-            _localServer.OnLog += msg => AppendLog($"[{DateTime.Now:HH:mm:ss}] {msg}");
-            _localServer.OnNetworkChanged += () => Dispatcher.BeginInvoke(UpdateSubscriptionUrlDisplay);
-            _shareService.OnLog += AppendLog;
-            _shareService.OnStatusChanged += () => Dispatcher.BeginInvoke(UpdateSubscriptionUrlDisplay);
-            _orchestrator.OnLog += AppendLog;
-            _orchestrator.OnSnapshotChanged += snapshot => Dispatcher.BeginInvoke(() => ApplySnapshot(snapshot));
-            _orchestrator.OnSurvivingNodesChanged += nodes => Dispatcher.BeginInvoke(() =>
+            _onLogAddedHandler = EnqueueUiLog;
+            // Atomically snapshot + subscribe so background logs written during window startup are never lost
+            var existingLogs = _appLogBuffer.SnapshotAndSubscribe(_onLogAddedHandler);
+            if (existingLogs.Length > 0)
             {
-                NodesGrid.ItemsSource = null;
+                foreach (var line in existingLogs)
+                {
+                    _logBuffer.AddLast(line);
+                }
+                TxtLogs.Text = string.Join(Environment.NewLine, _logBuffer);
+                TxtLogs.ScrollToEnd();
+            }
+
+            _onLocalNetworkChangedHandler = () => Dispatcher.BeginInvoke(() =>
+            {
+                if (!_isClosed) UpdateSubscriptionUrlDisplay();
+            });
+            _onShareStatusChangedHandler = () => Dispatcher.BeginInvoke(() =>
+            {
+                if (!_isClosed) UpdateSubscriptionUrlDisplay();
+            });
+            _onSnapshotChangedHandler = snapshot => Dispatcher.BeginInvoke(() =>
+            {
+                if (!_isClosed) ApplySnapshot(snapshot);
+            });
+            _onSurvivingNodesChangedHandler = nodes => Dispatcher.BeginInvoke(() =>
+            {
+                if (_isClosed) return;
                 NodesGrid.ItemsSource = nodes;
             });
+            _localServer.OnNetworkChanged += _onLocalNetworkChangedHandler;
+            _shareService.OnStatusChanged += _onShareStatusChangedHandler;
+            _orchestrator.OnSnapshotChanged += _onSnapshotChangedHandler;
+            _orchestrator.OnSurvivingNodesChanged += _onSurvivingNodesChangedHandler;
 
-            if (_orchestrator.SurvivingNodes.Count > 0)
+            var survivingNodes = _orchestrator.GetOrLoadSurvivingNodes();
+            if (survivingNodes.Count > 0)
             {
-                NodesGrid.ItemsSource = _orchestrator.SurvivingNodes;
+                NodesGrid.ItemsSource = survivingNodes;
             }
 
             ApplySnapshot(_orchestrator.CurrentSnapshot);
@@ -113,26 +150,60 @@ namespace V2SubAuto.Views
 
         public void LogRaw(string formattedLine)
         {
-            AppendLog(formattedLine);
+            _appLogBuffer.AddRaw(formattedLine);
         }
 
         public void LogWarning(string message)
         {
-            AppendLog($"[{DateTime.Now:HH:mm:ss}] WARNING: {message}");
+            _appLogBuffer.AddWarning(message);
         }
 
         private void Window_Closing(object? sender, CancelEventArgs e)
         {
-            if (!_allowClose)
+            bool committed = CommitPendingSubsGridEdits();
+            if (committed || _subSavePending)
+            {
+                bool shouldLog = _subSaveLogPending;
+                _subSavePending = false;
+                _subSaveLogPending = false;
+                SaveSubscriptionsToSettings(logChange: shouldLog);
+            }
+
+            // If a core download is actively running inside this window, hide instead of closing
+            // so the user still sees the completion message; otherwise close completely to free WPF memory.
+            if (!_allowClose && _isDownloadingCores)
             {
                 e.Cancel = true;
                 Hide();
+                return;
             }
-            else
-            {
-                _logFlushTimer.Stop();
-                try { _exitCts.Cancel(); } catch { }
-            }
+
+            _logFlushTimer.Stop();
+            try { _exitCts.Cancel(); } catch { }
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            _isClosed = true;
+            _logFlushTimer.Stop();
+
+            _appLogBuffer.OnLineAdded -= _onLogAddedHandler;
+            _localServer.OnNetworkChanged -= _onLocalNetworkChangedHandler;
+            _shareService.OnStatusChanged -= _onShareStatusChangedHandler;
+            _orchestrator.OnSnapshotChanged -= _onSnapshotChangedHandler;
+            _orchestrator.OnSurvivingNodesChanged -= _onSurvivingNodesChangedHandler;
+
+            try { _exitCts.Cancel(); } catch { }
+            try { _exitCts.Dispose(); } catch { }
+
+            NodesGrid.ItemsSource = null;
+            SubsGrid.ItemsSource = null;
+            _subscriptions.Clear();
+            while (_pendingLogs.TryDequeue(out _)) { }
+            _logBuffer.Clear();
+            TxtLogs.Clear();
+
+            base.OnClosed(e);
         }
 
         private void UpdateSubscriptionUrlDisplay()
@@ -232,7 +303,7 @@ namespace V2SubAuto.Views
             ChkAllowLan.IsChecked = _settings.AllowLanAccess;
             ChkLegacyNoToken.IsChecked = _settings.UseLegacyUnauthenticatedUrls;
             ChkAppendMetrics.IsChecked = _settings.AppendMetricsToRemarks;
-            CmbSortOrder.SelectedIndex = _settings.OutputSortMode == SortOrderMode.DelayAscending ? 1 : 0;
+            SelectSortOrderComboItem(_settings.OutputSortMode);
             TxtMaxOutput.Text = _settings.MaxOutputConfigs.ToString(CultureInfo.InvariantCulture);
 
             ChkStepDedup.IsChecked = _settings.EnableDeduplication;
@@ -306,7 +377,15 @@ namespace V2SubAuto.Views
 
         private void AppendLog(string line)
         {
-            _pendingLogs.Enqueue(line);
+            _appLogBuffer.AddRaw(line);
+        }
+
+        private void EnqueueUiLog(string line)
+        {
+            if (!_isClosed)
+            {
+                _pendingLogs.Enqueue(line);
+            }
         }
 
         private void FlushPendingLogs()
@@ -317,6 +396,7 @@ namespace V2SubAuto.Views
             bool hadExisting = _logBuffer.Count > 0;
             bool changed = false;
 
+            int dequeuedCount = 0;
             while (_pendingLogs.TryDequeue(out var line))
             {
                 _logBuffer.AddLast(line);
@@ -324,6 +404,7 @@ namespace V2SubAuto.Views
                     sb.Append(Environment.NewLine);
                 sb.Append(line);
                 changed = true;
+                dequeuedCount++;
             }
 
             bool hasSelection = TxtLogs.SelectionLength > 0;
@@ -343,11 +424,27 @@ namespace V2SubAuto.Views
             if (!hasSelection && _logTrimDeferred)
             {
                 _logTrimDeferred = false;
+                _deferredLogLines = 0;
                 TxtLogs.Text = string.Join(Environment.NewLine, _logBuffer);
                 TxtLogs.ScrollToEnd();
             }
             else if (changed)
             {
+                if (hasSelection)
+                {
+                    _deferredLogLines += dequeuedCount;
+                    if (_deferredLogLines > MaxLogLines)
+                    {
+                        // Cap WPF TextBox memory growth while user holds a selection; full tail restores when deselected
+                        _logTrimDeferred = true;
+                        return;
+                    }
+                }
+                else
+                {
+                    _deferredLogLines = 0;
+                }
+
                 TxtLogs.AppendText(sb.ToString());
                 if (!hasSelection)
                     TxtLogs.ScrollToEnd();
@@ -498,7 +595,7 @@ namespace V2SubAuto.Views
 
         private void BtnHideToTray_Click(object sender, RoutedEventArgs e)
         {
-            Hide();
+            Close();
         }
 
         private void BtnCopyShareUrl_Click(object sender, RoutedEventArgs e)
@@ -738,6 +835,7 @@ namespace V2SubAuto.Views
 
             Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
             {
+                if (_isClosed || !_subSavePending) return;
                 bool shouldLog = _subSaveLogPending;
                 _subSavePending = false;
                 _subSaveLogPending = false;
@@ -775,6 +873,7 @@ namespace V2SubAuto.Views
 
             Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
             {
+                if (_isClosed) return;
                 if (!SubsGrid.IsKeyboardFocusWithin && CommitPendingSubsGridEdits())
                 {
                     SaveSubscriptionsToSettings();
@@ -894,15 +993,29 @@ namespace V2SubAuto.Views
 
                 // Commit any pending subscription edits so Save Settings never overwrites them with stale data
                 CommitPendingSubsGridEdits();
-                _settings.Subscriptions = _subscriptions
-                    .Where(x => SubscriptionImportParser.TryParseHttpUrl(x.Url, out _))
-                    .Select(x => new SubscriptionSource
+                var validSubs = new List<SubscriptionSource>(_subscriptions.Count);
+                int invalidSubCount = 0;
+                foreach (var x in _subscriptions)
+                {
+                    if (SubscriptionImportParser.TryParseHttpUrl(x.Url, out _))
                     {
-                        Name = (x.Name ?? string.Empty).Trim(),
-                        Url = x.Url.Trim(),
-                        Enabled = x.Enabled
-                    })
-                    .ToList();
+                        validSubs.Add(new SubscriptionSource
+                        {
+                            Name = (x.Name ?? string.Empty).Trim(),
+                            Url = x.Url.Trim(),
+                            Enabled = x.Enabled
+                        });
+                    }
+                    else if (!string.IsNullOrWhiteSpace(x.Url) || !string.IsNullOrWhiteSpace(x.Name))
+                    {
+                        invalidSubCount++;
+                    }
+                }
+                _settings.Subscriptions = validSubs;
+                if (invalidSubCount > 0)
+                {
+                    LogWarning($"Ignored {invalidSubCount} subscription row(s) with invalid or non-HTTP(S) URLs while saving settings.");
+                }
 
                 int oldPort = _settings.LocalServerPort;
                 bool oldAllowLan = _settings.AllowLanAccess;
@@ -919,9 +1032,7 @@ namespace V2SubAuto.Views
                 _settings.UseLegacyUnauthenticatedUrls = ChkLegacyNoToken.IsChecked == true;
 
                 _settings.AppendMetricsToRemarks = ChkAppendMetrics.IsChecked == true;
-                _settings.OutputSortMode = CmbSortOrder.SelectedIndex == 1
-                    ? SortOrderMode.DelayAscending
-                    : SortOrderMode.SpeedDescending;
+                _settings.OutputSortMode = GetSelectedSortOrderMode();
                 _settings.MaxOutputConfigs = maxOut;
 
                 _settings.EnableDeduplication = ChkStepDedup.IsChecked == true;
@@ -949,6 +1060,7 @@ namespace V2SubAuto.Views
                 _settings.SingboxExecutablePath = singboxPathInput;
 
                 bool portWarning = false;
+                bool portReverted = false;
                 bool requireToken = !_settings.UseLegacyUnauthenticatedUrls;
                 bool authModeChanged = oldLegacyNoToken != _settings.UseLegacyUnauthenticatedUrls;
                 if (oldPort != _settings.LocalServerPort || oldAllowLan != _settings.AllowLanAccess || authModeChanged || !wasServerRunning)
@@ -959,17 +1071,21 @@ namespace V2SubAuto.Views
                         portWarning = true;
                         LogWarning($"Could not bind subscription server to port {_settings.LocalServerPort}.");
 
-                        // Always revert failed port/LAN settings so an unusable port is not persisted,
-                        // even when the server was already stopped.
-                        if (oldPort != _settings.LocalServerPort || oldAllowLan != _settings.AllowLanAccess)
+                        // Always revert failed port/LAN/auth settings so an unusable configuration is not persisted
+                        if (oldPort != _settings.LocalServerPort || oldAllowLan != _settings.AllowLanAccess || authModeChanged)
                         {
+                            portReverted = oldPort != _settings.LocalServerPort;
                             _settings.LocalServerPort = oldPort;
                             _settings.AllowLanAccess = oldAllowLan;
+                            _settings.UseLegacyUnauthenticatedUrls = oldLegacyNoToken;
                             TxtLocalPort.Text = oldPort.ToString(CultureInfo.InvariantCulture);
                             ChkAllowLan.IsChecked = oldAllowLan;
+                            ChkLegacyNoToken.IsChecked = oldLegacyNoToken;
+                            requireToken = !oldLegacyNoToken;
+                            authModeChanged = false;
                             if (wasServerRunning)
                             {
-                                _localServer.Start(oldPort, oldAllowLan, _settings.LocalServerAccessToken, requireToken);
+                                _localServer.Start(oldPort, oldAllowLan, _settings.LocalServerAccessToken, !oldLegacyNoToken);
                             }
                         }
                     }
@@ -1002,7 +1118,9 @@ namespace V2SubAuto.Views
                 AppendLog($"[{DateTime.Now:HH:mm:ss}] Settings saved.");
                 MessageBox.Show(
                     portWarning
-                        ? $"Settings saved, but the subscription server could not bind to port {port} (reverted to previous working port if available)."
+                        ? (portReverted
+                            ? $"Settings saved, but the subscription server could not bind to port {port} (reverted to previous port {oldPort})."
+                            : $"Settings saved, but the subscription server could not bind to port {port}.")
                         : "Settings saved and applied.",
                     "V2SubAuto",
                     MessageBoxButton.OK,
@@ -1016,6 +1134,7 @@ namespace V2SubAuto.Views
 
         private async void BtnDownloadCores_Click(object sender, RoutedEventArgs e)
         {
+            _isDownloadingCores = true;
             BtnDownloadCores.IsEnabled = false;
             BtnDownloadCores.Content = "Downloading Cores...";
             try
@@ -1061,12 +1180,13 @@ namespace V2SubAuto.Views
                     MessageBoxButton.OK,
                     xrayOk && sbOk ? MessageBoxImage.Information : MessageBoxImage.Warning);
             }
-            catch (OperationCanceledException) when (_allowClose)
+            catch (OperationCanceledException) when (_allowClose || _isClosed)
             {
-                // App is exiting
+                // App is exiting or window closed
             }
             catch (Exception ex)
             {
+                if (_allowClose || _isClosed) return;
                 LogWarning($"Core download failed: {ex.Message}");
                 MessageBox.Show(
                     $"Core download failed: {ex.Message}",
@@ -1076,7 +1196,8 @@ namespace V2SubAuto.Views
             }
             finally
             {
-                if (!_allowClose)
+                _isDownloadingCores = false;
+                if (!_allowClose && !_isClosed)
                 {
                     BtnDownloadCores.Content = "Download / Update Latest Xray & sing-box";
                     BtnDownloadCores.IsEnabled = true;
@@ -1091,6 +1212,7 @@ namespace V2SubAuto.Views
 
         private void BtnClearLogs_Click(object sender, RoutedEventArgs e)
         {
+            _appLogBuffer.Clear();
             while (_pendingLogs.TryDequeue(out _)) { }
             _logBuffer.Clear();
             _logTrimDeferred = false;
@@ -1100,6 +1222,32 @@ namespace V2SubAuto.Views
         private void BtnExitApp_Click(object sender, RoutedEventArgs e)
         {
             _exitAction();
+        }
+
+        private void SelectSortOrderComboItem(SortOrderMode mode)
+        {
+            var targetTag = mode.ToString();
+            for (int i = 0; i < CmbSortOrder.Items.Count; i++)
+            {
+                if (CmbSortOrder.Items[i] is ComboBoxItem item &&
+                    string.Equals(item.Tag as string, targetTag, StringComparison.OrdinalIgnoreCase))
+                {
+                    CmbSortOrder.SelectedIndex = i;
+                    return;
+                }
+            }
+            CmbSortOrder.SelectedIndex = 0;
+        }
+
+        private SortOrderMode GetSelectedSortOrderMode()
+        {
+            if (CmbSortOrder.SelectedItem is ComboBoxItem item &&
+                item.Tag is string tag &&
+                Enum.TryParse<SortOrderMode>(tag, ignoreCase: true, out var parsed))
+            {
+                return parsed;
+            }
+            return SortOrderMode.SpeedDescending;
         }
     }
 }

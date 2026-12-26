@@ -114,7 +114,16 @@ namespace V2SubAuto.Services
                 using var key = Registry.CurrentUser.OpenSubKey(RunRegistryPath, writable: false);
                 if (key == null) return false;
                 var val = key.GetValue(GetRegistryValueName()) as string;
-                return !string.IsNullOrWhiteSpace(val);
+                if (string.IsNullOrWhiteSpace(val)) return false;
+
+                var exePath = GetExecutablePath();
+                if (string.IsNullOrWhiteSpace(exePath)) return false;
+
+                var trimmed = val.Trim();
+                string storedPath = trimmed.StartsWith('"')
+                    ? trimmed[1..Math.Max(1, trimmed.IndexOf('"', 1))]
+                    : trimmed.Split(' ', 2)[0];
+                return string.Equals(Path.GetFullPath(storedPath), Path.GetFullPath(exePath), StringComparison.OrdinalIgnoreCase);
             }
             catch
             {

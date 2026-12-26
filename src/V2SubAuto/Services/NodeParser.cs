@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -7,6 +8,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using V2SubAuto.Models;
 
 namespace V2SubAuto.Services
@@ -137,7 +139,6 @@ namespace V2SubAuto.Services
 
         private static (ProxyNode? Node, UriParseFailureReason Reason, string SchemeHint) ParseSingleUriDetailed(string uri, string sourceName)
         {
-            var schemeHint = ExtractSafeSchemeHint(uri);
             try
             {
                 if (uri.StartsWith("vmess://", StringComparison.OrdinalIgnoreCase))
@@ -192,11 +193,11 @@ namespace V2SubAuto.Services
                     return node != null ? (node, UriParseFailureReason.None, "anytls") : (null, UriParseFailureReason.InvalidUri, "anytls");
                 }
 
-                return (null, UriParseFailureReason.UnsupportedScheme, schemeHint);
+                return (null, UriParseFailureReason.UnsupportedScheme, ExtractSafeSchemeHint(uri));
             }
             catch
             {
-                return (null, UriParseFailureReason.MalformedPayload, schemeHint);
+                return (null, UriParseFailureReason.MalformedPayload, ExtractSafeSchemeHint(uri));
             }
         }
 
@@ -228,7 +229,7 @@ namespace V2SubAuto.Services
             var address = UnwrapIpv6(GetJsonString(root, "add").Trim());
             var port = GetJsonInt(root, "port");
             var id = GetJsonString(root, "id");
-            if (string.IsNullOrWhiteSpace(address) || port <= 0 || string.IsNullOrWhiteSpace(id))
+            if (string.IsNullOrWhiteSpace(address) || port <= 0 || port > 65535 || string.IsNullOrWhiteSpace(id))
                 return null;
 
             var net = NormalizeNetwork(GetJsonString(root, "net", "tcp"));
@@ -238,6 +239,12 @@ namespace V2SubAuto.Services
             var tls = GetJsonString(root, "tls");
             var sni = GetJsonString(root, "sni");
             bool isTls = string.Equals(tls, "tls", StringComparison.OrdinalIgnoreCase);
+
+            var scy = GetJsonString(root, "scy");
+            if (string.IsNullOrWhiteSpace(scy))
+                scy = GetJsonString(root, "security");
+            if (string.IsNullOrWhiteSpace(scy))
+                scy = "auto";
 
             var node = new ProxyNode
             {
@@ -249,17 +256,18 @@ namespace V2SubAuto.Services
                 Port = port,
                 Password = id,
                 VmessAlterId = GetJsonInt(root, "aid"),
-                VmessSecurity = GetJsonString(root, "scy", GetJsonString(root, "security", "auto")),
+                VmessSecurity = scy,
                 Network = net,
                 StreamSecurity = isTls ? "tls" : string.Empty,
                 Sni = isTls ? (!string.IsNullOrWhiteSpace(sni) ? sni : FirstHost(host)) : string.Empty,
-                Alpn = GetJsonString(root, "alpn"),
-                Fingerprint = GetJsonString(root, "fp"),
-                AllowInsecure = GetJsonBool(root, "insecure") || GetJsonBool(root, "allowInsecure")
+                Alpn = isTls ? GetJsonString(root, "alpn") : string.Empty,
+                Fingerprint = isTls ? GetJsonString(root, "fp") : string.Empty,
+                AllowInsecure = isTls && (GetJsonBool(root, "insecure") || GetJsonBool(root, "allowInsecure"))
             };
 
-            var grpcMode = string.Equals(net, "grpc", StringComparison.OrdinalIgnoreCase) ? headerType : string.Empty;
-            ApplyTransportFields(node, net, headerType, host, path, string.Empty, string.Empty, grpcMode, string.Empty, string.Empty);
+            var mode = string.Equals(net, "grpc", StringComparison.OrdinalIgnoreCase) ? headerType : GetJsonString(root, "mode");
+            var extra = GetJsonString(root, "extra");
+            ApplyTransportFields(node, net, headerType, host, path, string.Empty, string.Empty, mode, extra, string.Empty);
             return node;
         }
 
@@ -391,10 +399,11 @@ namespace V2SubAuto.Services
                 var hostPortPart = body[(atIdx + 1)..];
                 if (!userInfoPart.Contains(':'))
                 {
-                    var decodedUserInfo = TryDecodeBase64(userInfoPart);
+                    var unescapedUserInfo = SafeUnescape(userInfoPart);
+                    var decodedUserInfo = TryDecodeBase64(unescapedUserInfo) ?? TryDecodeBase64(userInfoPart);
                     userInfoPart = !string.IsNullOrEmpty(decodedUserInfo) && decodedUserInfo.Contains(':')
                         ? decodedUserInfo
-                        : SafeUnescape(userInfoPart);
+                        : unescapedUserInfo;
                 }
                 else
                 {
@@ -413,10 +422,27 @@ namespace V2SubAuto.Services
             {
                 var decoded = TryDecodeBase64(body);
                 if (string.IsNullOrWhiteSpace(decoded)) return null;
+                var decHash = decoded.IndexOf('#');
+                if (decHash >= 0)
+                {
+                    if (string.IsNullOrWhiteSpace(remarks))
+                        remarks = SafeUnescape(decoded[(decHash + 1)..]);
+                    decoded = decoded[..decHash];
+                }
                 var decAt = decoded.LastIndexOf('@');
                 if (decAt <= 0) return null;
                 var userInfo = decoded[..decAt];
                 var hostPort = decoded[(decAt + 1)..];
+                var decQ = hostPort.IndexOf('?');
+                if (decQ >= 0)
+                {
+                    if (string.IsNullOrEmpty(ssPlugin))
+                    {
+                        var decQDict = ParseQuery(hostPort[decQ..]);
+                        ssPlugin = GetQuery(decQDict, "plugin", string.Empty);
+                    }
+                    hostPort = hostPort[..decQ];
+                }
                 var colon = userInfo.IndexOf(':');
                 if (colon <= 0) return null;
                 method = userInfo[..colon];
@@ -448,8 +474,12 @@ namespace V2SubAuto.Services
                 ? "hy2://"
                 : "hysteria2://";
 
+            string authorityMport = string.Empty;
             if (!TrySplitProxyUri(rawUri, schemePrefix, defaultPort: 443, out var userInfo, out var host, out var port, out var queryPart, out var fragment))
-                return null;
+            {
+                if (!TrySplitHysteria2MultiPortUri(rawUri, schemePrefix, out userInfo, out host, out port, out authorityMport, out queryPart, out fragment))
+                    return null;
+            }
 
             var query = ParseQuery(queryPart);
             var cleanHost = UnwrapIpv6(host);
@@ -459,7 +489,7 @@ namespace V2SubAuto.Services
                 ? GetQuery(query, "obfs-password", string.Empty)
                 : string.Empty;
 
-            var mport = GetQuery(query, "mport", GetQuery(query, "ports", string.Empty));
+            var mport = GetQuery(query, "mport", GetQuery(query, "ports", authorityMport));
             var hopInterval = GetQuery(query, "hop_interval", GetQuery(query, "hop-interval", string.Empty));
             var pinSha256 = GetQuery(query, "pinSHA256", string.Empty);
 
@@ -492,10 +522,9 @@ namespace V2SubAuto.Services
             var cleanHost = UnwrapIpv6(host);
             var remarks = DecodeFragment(fragment, $"{cleanHost}:{port}");
 
-            var userInfo = SafeUnescape(rawUserInfo);
-            var parts = userInfo.Split(':', 2);
-            var uuid = parts.Length > 0 ? parts[0] : string.Empty;
-            var password = parts.Length > 1 ? parts[1] : string.Empty;
+            var parts = rawUserInfo.Split(':', 2);
+            var uuid = parts.Length > 0 ? SafeUnescape(parts[0]) : string.Empty;
+            var password = parts.Length > 1 ? SafeUnescape(parts[1]) : string.Empty;
 
             return new ProxyNode
             {
@@ -527,13 +556,24 @@ namespace V2SubAuto.Services
             if (!string.IsNullOrEmpty(rawUserInfo))
             {
                 var info = rawUserInfo;
+                bool wasBase64 = false;
                 if (!info.Contains(':'))
                 {
-                    info = TryDecodeBase64(info) ?? info;
+                    var unescaped = SafeUnescape(info);
+                    var decoded = TryDecodeBase64(unescaped) ?? TryDecodeBase64(info);
+                    if (!string.IsNullOrEmpty(decoded))
+                    {
+                        info = decoded;
+                        wasBase64 = true;
+                    }
+                    else
+                    {
+                        info = unescaped;
+                    }
                 }
                 var parts = info.Split(':', 2);
-                user = SafeUnescape(parts[0]);
-                if (parts.Length > 1) pass = SafeUnescape(parts[1]);
+                user = wasBase64 ? parts[0] : SafeUnescape(parts[0]);
+                if (parts.Length > 1) pass = wasBase64 ? parts[1] : SafeUnescape(parts[1]);
             }
 
             return new ProxyNode
@@ -777,7 +817,8 @@ namespace V2SubAuto.Services
                             {
                                 oldPs = jv.TryGetValue<string>(out var strPs) ? strPs : jv.ToJsonString();
                             }
-                            jsonNode["ps"] = $"{oldPs} {tag}".Trim();
+                            var cleanPs = StripTrailingMetricTags(oldPs);
+                            jsonNode["ps"] = $"{cleanPs} {tag}".Trim();
                             var updated = Convert.ToBase64String(Encoding.UTF8.GetBytes(jsonNode.ToJsonString(RelaxedJsonOptions)));
                             return "vmess://" + updated;
                         }
@@ -791,7 +832,8 @@ namespace V2SubAuto.Services
 
             var hashIdx = node.RawUri.IndexOf('#');
             var basePart = hashIdx >= 0 ? node.RawUri[..hashIdx] : node.RawUri;
-            var newRemark = $"{node.Remarks} {tag}".Trim();
+            var cleanRemark = StripTrailingMetricTags(node.Remarks);
+            var newRemark = $"{cleanRemark} {tag}".Trim();
             return $"{basePart}#{Uri.EscapeDataString(newRemark)}";
         }
 
@@ -875,21 +917,136 @@ namespace V2SubAuto.Services
             return false;
         }
 
+        private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        private static readonly Regex TrailingMetricTagRegex = new(@"(?:\s*\[(?:tcp:\d+ms|\d+ms|\d+(?:\.\d+)?MB/s(?:\s*\|\s*\d+ms)?)\])+$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static string StripTrailingMetricTags(string? remark)
+        {
+            if (string.IsNullOrWhiteSpace(remark)) return string.Empty;
+            return TrailingMetricTagRegex.Replace(remark.Trim(), string.Empty).Trim();
+        }
+
+        private static bool TrySplitHysteria2MultiPortUri(
+            string rawUri,
+            string schemePrefix,
+            out string userInfo,
+            out string host,
+            out int port,
+            out string mport,
+            out string queryPart,
+            out string fragment)
+        {
+            userInfo = host = mport = queryPart = fragment = string.Empty;
+            port = 0;
+            if (!rawUri.StartsWith(schemePrefix, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var rest = rawUri.Substring(schemePrefix.Length);
+            int hashIdx = rest.IndexOf('#');
+            if (hashIdx >= 0)
+            {
+                fragment = rest[hashIdx..];
+                rest = rest[..hashIdx];
+            }
+            int qIdx = rest.IndexOf('?');
+            if (qIdx >= 0)
+            {
+                queryPart = rest[qIdx..];
+                rest = rest[..qIdx];
+            }
+            int slashIdx = rest.IndexOf('/');
+            if (slashIdx >= 0) rest = rest[..slashIdx];
+
+            int atIdx = rest.LastIndexOf('@');
+            if (atIdx < 0) return false;
+            userInfo = rest[..atIdx];
+            var authority = rest[(atIdx + 1)..].Trim();
+
+            string portSpec;
+            if (authority.StartsWith('['))
+            {
+                int closeIdx = authority.IndexOf(']');
+                if (closeIdx < 0 || closeIdx + 2 > authority.Length || authority[closeIdx + 1] != ':')
+                    return false;
+                host = authority[1..closeIdx];
+                portSpec = authority[(closeIdx + 2)..];
+            }
+            else
+            {
+                int colon = authority.LastIndexOf(':');
+                if (colon <= 0 || authority.IndexOf(':') != colon) return false;
+                host = authority[..colon];
+                portSpec = authority[(colon + 1)..];
+            }
+
+            if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(portSpec))
+                return false;
+
+            // Extract first valid port from range/list (e.g. "1000-2000" or "443,5000-6000")
+            int firstPort = 0;
+            foreach (var tok in portSpec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                int dash = tok.IndexOf('-');
+                var firstStr = dash > 0 ? tok[..dash].Trim() : tok;
+                if (int.TryParse(firstStr, NumberStyles.None, CultureInfo.InvariantCulture, out int p) && p is >= 1 and <= 65535)
+                {
+                    firstPort = p;
+                    break;
+                }
+            }
+            if (firstPort <= 0) return false;
+
+            port = firstPort;
+            mport = portSpec.Trim();
+            return true;
+        }
+
         public static string? TryDecodeBase64(string input)
         {
+            if (string.IsNullOrWhiteSpace(input)) return null;
+            char[]? charBuf = null;
+            byte[]? byteBuf = null;
             try
             {
-                var s = input.TrimStart('\uFEFF').Trim().Replace("\r", "").Replace("\n", "").Replace(" ", "");
-                s = s.Replace('-', '+').Replace('_', '/');
-                var mod = s.Length % 4;
+                var span = input.AsSpan().TrimStart('\uFEFF').Trim();
+                charBuf = ArrayPool<char>.Shared.Rent(span.Length + 4);
+                int len = 0;
+                for (int i = 0; i < span.Length; i++)
+                {
+                    char c = span[i];
+                    if (c is '\r' or '\n' or ' ' or '\t') continue;
+                    charBuf[len++] = c switch
+                    {
+                        '-' => '+',
+                        '_' => '/',
+                        _ => c
+                    };
+                }
+
+                if (len == 0) return null;
+                int mod = len % 4;
                 if (mod == 1) return null;
-                if (mod > 0) s = s.PadRight(s.Length + (4 - mod), '=');
-                var bytes = Convert.FromBase64String(s);
-                return Encoding.UTF8.GetString(bytes);
+                if (mod > 0)
+                {
+                    int pad = 4 - mod;
+                    for (int i = 0; i < pad; i++) charBuf[len++] = '=';
+                }
+
+                int maxBytes = (len / 4) * 3;
+                byteBuf = ArrayPool<byte>.Shared.Rent(maxBytes);
+                if (!Convert.TryFromBase64Chars(charBuf.AsSpan(0, len), byteBuf, out int bytesWritten))
+                    return null;
+
+                return StrictUtf8.GetString(byteBuf, 0, bytesWritten);
             }
             catch
             {
                 return null;
+            }
+            finally
+            {
+                if (charBuf != null) ArrayPool<char>.Shared.Return(charBuf);
+                if (byteBuf != null) ArrayPool<byte>.Shared.Return(byteBuf);
             }
         }
 
@@ -910,14 +1067,35 @@ namespace V2SubAuto.Services
         {
             var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (string.IsNullOrWhiteSpace(query)) return dict;
-            var q = query.TrimStart('?');
-            foreach (var pair in q.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            var remaining = query.AsSpan().TrimStart('?');
+            while (!remaining.IsEmpty)
             {
-                var kv = pair.Split('=', 2);
-                var key = SafeUnescape(kv[0]);
-                // Preserve literal '+' characters (common in Base64 publickey/pbk/reserved parameters)
-                var val = kv.Length > 1 ? SafeUnescape(kv[1]) : string.Empty;
-                dict[key] = val;
+                int ampIdx = remaining.IndexOf('&');
+                ReadOnlySpan<char> pair;
+                if (ampIdx >= 0)
+                {
+                    pair = remaining[..ampIdx];
+                    remaining = remaining[(ampIdx + 1)..];
+                }
+                else
+                {
+                    pair = remaining;
+                    remaining = ReadOnlySpan<char>.Empty;
+                }
+
+                if (pair.IsEmpty) continue;
+                int eqIdx = pair.IndexOf('=');
+                if (eqIdx >= 0)
+                {
+                    var key = SafeUnescape(pair[..eqIdx].ToString());
+                    // Preserve literal '+' characters (common in Base64 publickey/pbk/reserved parameters)
+                    var val = SafeUnescape(pair[(eqIdx + 1)..].ToString());
+                    dict[key] = val;
+                }
+                else
+                {
+                    dict[SafeUnescape(pair.ToString())] = string.Empty;
+                }
             }
             return dict;
         }
@@ -953,14 +1131,16 @@ namespace V2SubAuto.Services
                 if (closeIdx < 0 || closeIdx + 2 > hostPort.Length || hostPort[closeIdx + 1] != ':')
                     return false;
                 host = hostPort[1..closeIdx];
-                return int.TryParse(hostPort[(closeIdx + 2)..], NumberStyles.None, CultureInfo.InvariantCulture, out port);
+                return int.TryParse(hostPort[(closeIdx + 2)..], NumberStyles.None, CultureInfo.InvariantCulture, out port)
+                    && port is >= 1 and <= 65535;
             }
 
             var colon = hostPort.LastIndexOf(':');
             // Reject unbracketed IPv6 literals (multiple colons) so they are not misparsed as host:port
             if (colon <= 0 || hostPort.IndexOf(':') != colon) return false;
             host = hostPort[..colon];
-            return int.TryParse(hostPort[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out port);
+            return int.TryParse(hostPort[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out port)
+                && port is >= 1 and <= 65535;
         }
 
         private static bool IsTrue(string value)

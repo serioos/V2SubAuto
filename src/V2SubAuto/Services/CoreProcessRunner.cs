@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -198,6 +199,15 @@ namespace V2SubAuto.Services
 
                 lock (_jobLock)
                 {
+                    if (_disposed)
+                    {
+                        _trackedProcesses.TryRemove(childPid, out _);
+                        KillAndWait(proc);
+                        TryDelete(configPath);
+                        PortAllocator.ReleasePorts(leasedPorts);
+                        return (null, "CoreProcessRunner has been disposed.");
+                    }
+
                     if (_jobHandle != IntPtr.Zero)
                     {
                         try
@@ -495,9 +505,12 @@ namespace V2SubAuto.Services
             int tableClass,
             uint reserved);
 
+        private const uint ErrorInsufficientBuffer = 122;
+
         private static bool TryGetWindowsTcpListenerOwnerPid(int targetPort, out int ownerPid)
         {
             ownerPid = 0;
+            byte[]? rented = null;
             try
             {
                 int bufferSize = 0;
@@ -505,44 +518,71 @@ namespace V2SubAuto.Services
                 if (bufferSize <= 0)
                     return false;
 
-                IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
-                try
+                bufferSize += 1024; // Headroom for sockets opened between size query and table fetch
+
+                for (int attempt = 0; attempt < 3; attempt++)
                 {
-                    uint ret = GetExtendedTcpTable(buffer, ref bufferSize, false, AfInet, TcpTableOwnerPidListener, 0);
-                    if (ret != 0)
-                        return false;
-
-                    int rowCount = Marshal.ReadInt32(buffer);
-                    IntPtr rowPtr = IntPtr.Add(buffer, 4);
-                    int rowSize = Marshal.SizeOf<MIB_TCPROW_OWNER_PID>();
-
-                    for (int i = 0; i < rowCount; i++)
+                    if (rented == null || rented.Length < bufferSize)
                     {
-                        var row = Marshal.PtrToStructure<MIB_TCPROW_OWNER_PID>(rowPtr);
-                        if (row.dwState == MibTcpStateListen &&
-                            (row.dwLocalAddr == LoopbackIpv4NetworkOrder || row.dwLocalAddr == 0))
-                        {
-                            int localPort = (int)(((row.dwLocalPort & 0xFF) << 8) | ((row.dwLocalPort >> 8) & 0xFF));
-                            if (localPort == targetPort)
-                            {
-                                ownerPid = (int)row.dwOwningPid;
-                                return true;
-                            }
-                        }
-                        rowPtr = IntPtr.Add(rowPtr, rowSize);
+                        if (rented != null) ArrayPool<byte>.Shared.Return(rented);
+                        rented = ArrayPool<byte>.Shared.Rent(bufferSize);
                     }
 
-                    // Table query succeeded and no process is listening on targetPort yet
-                    return true;
+                    int callSize = rented.Length;
+                    var pin = GCHandle.Alloc(rented, GCHandleType.Pinned);
+                    try
+                    {
+                        IntPtr buffer = pin.AddrOfPinnedObject();
+                        uint ret = GetExtendedTcpTable(buffer, ref callSize, false, AfInet, TcpTableOwnerPidListener, 0);
+                        if (ret == ErrorInsufficientBuffer)
+                        {
+                            bufferSize = Math.Max(callSize + 1024, rented.Length * 2);
+                            continue;
+                        }
+                        if (ret != 0)
+                            return false;
+
+                        int rowCount = Marshal.ReadInt32(buffer);
+                        IntPtr rowPtr = IntPtr.Add(buffer, 4);
+                        int rowSize = Marshal.SizeOf<MIB_TCPROW_OWNER_PID>();
+
+                        for (int i = 0; i < rowCount; i++)
+                        {
+                            var row = Marshal.PtrToStructure<MIB_TCPROW_OWNER_PID>(rowPtr);
+                            if (row.dwState == MibTcpStateListen &&
+                                (row.dwLocalAddr == LoopbackIpv4NetworkOrder || row.dwLocalAddr == 0))
+                            {
+                                int localPort = (int)(((row.dwLocalPort & 0xFF) << 8) | ((row.dwLocalPort >> 8) & 0xFF));
+                                if (localPort == targetPort)
+                                {
+                                    ownerPid = (int)row.dwOwningPid;
+                                    return true;
+                                }
+                            }
+                            rowPtr = IntPtr.Add(rowPtr, rowSize);
+                        }
+
+                        // Table query succeeded and no process is listening on targetPort yet
+                        return true;
+                    }
+                    finally
+                    {
+                        pin.Free();
+                    }
                 }
-                finally
-                {
-                    Marshal.FreeHGlobal(buffer);
-                }
+
+                return false;
             }
             catch
             {
                 return false;
+            }
+            finally
+            {
+                if (rented != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
             }
         }
 

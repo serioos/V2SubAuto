@@ -192,7 +192,7 @@ namespace V2SubAuto.Views
             Close();
         }
 
-        private void BtnSave_Click(object sender, RoutedEventArgs e)
+        private async void BtnSave_Click(object sender, RoutedEventArgs e)
         {
             var folder = TxtFolderPath.Text.Trim();
             var group = (CmbGroupName.Text ?? string.Empty).Trim();
@@ -211,7 +211,7 @@ namespace V2SubAuto.Views
             if (port == _lanServerPort)
             {
                 MessageBox.Show(
-                    $"Share URL Port ({port}) cannot be the same as the existing LAN URL port ({_lanServerPort}). Please choose a different port.",
+                    $"Share URL Port ({port}) cannot be the same as the existing Sub URL port ({_lanServerPort}). Please choose a different port.",
                     "Port Conflict",
                     MessageBoxButton.OK,
                     MessageBoxImage.Warning);
@@ -230,7 +230,31 @@ namespace V2SubAuto.Views
                 return;
             }
 
-            var validation = V2RayNConfigReader.ValidateFolder(folder);
+            BtnSave.IsEnabled = false;
+            V2RayNFolderValidation validation;
+            try
+            {
+                validation = await Task.Run(() => V2RayNConfigReader.ValidateFolder(folder));
+            }
+            catch (Exception ex)
+            {
+                if (!IsLoaded) return;
+                MessageBox.Show(
+                    $"Could not validate V2RayN folder: {ex.Message}",
+                    "Invalid V2RayN Config Folder",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+            finally
+            {
+                if (IsLoaded)
+                    BtnSave.IsEnabled = true;
+            }
+
+            if (!IsLoaded)
+                return;
+
             if (!validation.IsValid)
             {
                 MessageBox.Show(

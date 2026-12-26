@@ -7,3 +7,5 @@ publish/
 data/
 logs/
 temp/
+*.bak
+*.zip

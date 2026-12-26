@@ -18,7 +18,7 @@
         <SolidColorBrush x:Key="AccentRedHover" Color="#DC2626"/>
 
         <Style TargetType="TextBlock">
-            <Setter Property="FontFamily" Value="Segoe UI Variable, Segoe UI, sans-serif"/>
+            <Setter Property="FontFamily" Value="Segoe UI Variable, Segoe UI"/>
         </Style>
 
         <Style TargetType="TextBox">
@@ -157,7 +157,7 @@
                                             CornerRadius="4"
                                             Margin="0,2,0,0">
                                         <ScrollViewer Margin="2" SnapsToDevicePixels="True">
-                                            <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/>
+                                            <VirtualizingStackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/>
                                         </ScrollViewer>
                                     </Border>
                                 </Grid>

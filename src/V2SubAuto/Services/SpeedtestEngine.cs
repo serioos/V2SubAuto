@@ -216,6 +216,13 @@ namespace V2SubAuto.Services
         {
             if (nodes.Count == 0) return;
 
+            if (!Uri.TryCreate(settings.RealPingTestUrl, UriKind.Absolute, out var pingUri) ||
+                (pingUri.Scheme != Uri.UriSchemeHttp && pingUri.Scheme != Uri.UriSchemeHttps))
+            {
+                log($"Real Delay skipped: invalid RealPingTestUrl '{settings.RealPingTestUrl}'.");
+                return;
+            }
+
             int completed = 0;
             int total = nodes.Count;
             int pageSize = Math.Clamp(settings.RealPingBatchSize, 1, AppSettings.MaxRealPingBatchSize);
@@ -1065,15 +1072,18 @@ namespace V2SubAuto.Services
                 }
             }
 
-            if (maxBytesPerSecond <= 0 && totalBytes > 0)
+            var activeSeconds = lastReadTotalSeconds > 0.05
+                ? lastReadTotalSeconds
+                : (totalSw?.Elapsed.TotalSeconds ?? 0);
+            double reportedBytesPerSecond = maxBytesPerSecond;
+            if (totalBytes > 0 && activeSeconds >= 2.0)
             {
-                var activeSeconds = lastReadTotalSeconds > 0.05
-                    ? lastReadTotalSeconds
-                    : (totalSw?.Elapsed.TotalSeconds ?? 0);
-                if (activeSeconds > 0.05)
-                {
-                    maxBytesPerSecond = totalBytes / activeSeconds;
-                }
+                // Prefer sustained average throughput over >= 2s to avoid initial TCP/buffer burst distortion
+                reportedBytesPerSecond = totalBytes / activeSeconds;
+            }
+            else if (reportedBytesPerSecond <= 0 && totalBytes > 0 && activeSeconds > 0.05)
+            {
+                reportedBytesPerSecond = totalBytes / activeSeconds;
             }
 
             bool effectiveConnected = connected && totalBytes > 0;
@@ -1081,7 +1091,7 @@ namespace V2SubAuto.Services
             {
                 error = $"Speedtest returned 0 bytes from {speedTestUrl}";
             }
-            return (effectiveConnected, Math.Round(maxBytesPerSecond / 1_000_000.0, 2), error);
+            return (effectiveConnected, Math.Round(reportedBytesPerSecond / 1_000_000.0, 2), error);
         }
 
         private static SocketsHttpHandler CreateProxyHandler(int localPort, TimeSpan connectTimeout)

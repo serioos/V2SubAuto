@@ -6,7 +6,7 @@ namespace V2SubAuto.Services
 {
     /// <summary>
     /// High-throughput port of V2RayN's ConfigDbHandler.DedupServerList & CompareProfileItem,
-    /// using a zero-allocation IEqualityComparer&lt;ProxyNode&gt; over all identity, transport, and TLS/Reality fields.
+    /// using an IEqualityComparer&lt;ProxyNode&gt; over protocol-scoped identity, normalized transport, and TLS/Reality fields.
     /// </summary>
     public static class DeduplicationService
     {
@@ -52,6 +52,34 @@ namespace V2SubAuto.Services
             private static ReadOnlySpan<char> TrimSpan(string? s) =>
                 string.IsNullOrEmpty(s) ? ReadOnlySpan<char>.Empty : s.AsSpan().Trim();
 
+            private static string NormalizeSecurity(string? s)
+            {
+                var span = TrimSpan(s);
+                if (span.IsEmpty || span.Equals("none", StringComparison.OrdinalIgnoreCase))
+                    return string.Empty;
+                return span.ToString().ToLowerInvariant();
+            }
+
+            private static string NormalizeNet(string? s)
+            {
+                var span = TrimSpan(s);
+                if (span.IsEmpty || span.Equals("raw", StringComparison.OrdinalIgnoreCase))
+                    return "tcp";
+                if (span.Equals("http", StringComparison.OrdinalIgnoreCase))
+                    return "h2";
+                return span.ToString().ToLowerInvariant();
+            }
+
+            private static string CanonicalizeCsv(string? s)
+            {
+                if (string.IsNullOrWhiteSpace(s)) return string.Empty;
+                if (!s.Contains(',')) return s.Trim().ToLowerInvariant();
+                var parts = s.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                for (int i = 0; i < parts.Length; i++) parts[i] = parts[i].ToLowerInvariant();
+                Array.Sort(parts, StringComparer.Ordinal);
+                return string.Join(',', parts);
+            }
+
             private static bool EqExact(string? a, string? b) =>
                 string.Equals(a ?? string.Empty, b ?? string.Empty, StringComparison.Ordinal);
 
@@ -74,11 +102,19 @@ namespace V2SubAuto.Services
                 if (ReferenceEquals(x, y)) return true;
                 if (x is null || y is null) return false;
 
+                var secX = NormalizeSecurity(x.StreamSecurity);
+                var secY = NormalizeSecurity(y.StreamSecurity);
+                if (!string.Equals(secX, secY, StringComparison.Ordinal))
+                    return false;
+
+                bool hasSec = secX.Length > 0;
+                bool isReality = secX == "reality";
+
                 return x.Protocol == y.Protocol
                     && x.Port == y.Port
                     && x.VmessAlterId == y.VmessAlterId
                     && x.WgMtu == y.WgMtu
-                    && x.AllowInsecure == y.AllowInsecure
+                    && (!hasSec || x.AllowInsecure == y.AllowInsecure)
                     && EqTrimIgnoreCase(x.Address, y.Address)
                     && EqExact(x.Password, y.Password)
                     && EqExact(x.Username, y.Username)
@@ -86,7 +122,7 @@ namespace V2SubAuto.Services
                     && EqTrimIgnoreCase(x.SsMethod, y.SsMethod)
                     && EqExact(x.SsPlugin, y.SsPlugin)
                     && EqTrimIgnoreCase(x.VmessSecurity, y.VmessSecurity)
-                    && EqTrimIgnoreCase(x.Network, y.Network)
+                    && string.Equals(NormalizeNet(x.Network), NormalizeNet(y.Network), StringComparison.Ordinal)
                     && EqTrimIgnoreCase(x.RawHeaderType, y.RawHeaderType)
                     && EqTrimIgnoreCase(x.Host, y.Host)
                     && EqExact(x.Path, y.Path)
@@ -97,31 +133,34 @@ namespace V2SubAuto.Services
                     && EqTrimIgnoreCase(x.GrpcMode, y.GrpcMode)
                     && EqTrimIgnoreCase(x.KcpHeaderType, y.KcpHeaderType)
                     && EqExact(x.KcpSeed, y.KcpSeed)
-                    && EqTrimIgnoreCase(x.StreamSecurity, y.StreamSecurity)
                     && EqTrimIgnoreCase(x.Flow, y.Flow)
                     && EqExact(x.SalamanderPass, y.SalamanderPass)
-                    && EqTrimIgnoreCase(x.Hysteria2Ports, y.Hysteria2Ports)
+                    && string.Equals(CanonicalizeCsv(x.Hysteria2Ports), CanonicalizeCsv(y.Hysteria2Ports), StringComparison.Ordinal)
                     && EqTrimIgnoreCase(x.Hysteria2HopInterval, y.Hysteria2HopInterval)
                     && EqTrimIgnoreCase(x.CongestionControl, y.CongestionControl)
-                    && EqTrimIgnoreCase(x.Sni, y.Sni)
-                    && EqTrimIgnoreCase(x.Alpn, y.Alpn)
-                    && EqTrimIgnoreCase(x.Fingerprint, y.Fingerprint)
-                    && EqExact(x.PublicKey, y.PublicKey)
-                    && EqExact(x.ShortId, y.ShortId)
-                    && EqExact(x.SpiderX, y.SpiderX)
-                    && EqExact(x.CertificatePinSha256, y.CertificatePinSha256)
+                    && (!hasSec || EqTrimIgnoreCase(x.Sni, y.Sni))
+                    && (!hasSec || string.Equals(CanonicalizeCsv(x.Alpn), CanonicalizeCsv(y.Alpn), StringComparison.Ordinal))
+                    && (!hasSec || EqTrimIgnoreCase(x.Fingerprint, y.Fingerprint))
+                    && (!isReality || EqExact(x.PublicKey, y.PublicKey))
+                    && (!isReality || EqExact(x.ShortId, y.ShortId))
+                    && (!isReality || EqExact(x.SpiderX, y.SpiderX))
+                    && (!hasSec || EqExact(x.CertificatePinSha256, y.CertificatePinSha256))
                     && EqExact(x.WgLocalAddress, y.WgLocalAddress)
                     && EqExact(x.WgReserved, y.WgReserved);
             }
 
             public int GetHashCode(ProxyNode n)
             {
+                var sec = NormalizeSecurity(n.StreamSecurity);
+                bool hasSec = sec.Length > 0;
+                bool isReality = sec == "reality";
+
                 var hc = new HashCode();
                 hc.Add((int)n.Protocol);
                 hc.Add(n.Port);
                 hc.Add(n.VmessAlterId);
                 hc.Add(n.WgMtu);
-                hc.Add(n.AllowInsecure);
+                hc.Add(hasSec && n.AllowInsecure);
                 AddTrimIgnoreCase(ref hc, n.Address);
                 AddExact(ref hc, n.Password);
                 AddExact(ref hc, n.Username);
@@ -129,7 +168,7 @@ namespace V2SubAuto.Services
                 AddTrimIgnoreCase(ref hc, n.SsMethod);
                 AddExact(ref hc, n.SsPlugin);
                 AddTrimIgnoreCase(ref hc, n.VmessSecurity);
-                AddTrimIgnoreCase(ref hc, n.Network);
+                AddExact(ref hc, NormalizeNet(n.Network));
                 AddTrimIgnoreCase(ref hc, n.RawHeaderType);
                 AddTrimIgnoreCase(ref hc, n.Host);
                 AddExact(ref hc, n.Path);
@@ -140,19 +179,25 @@ namespace V2SubAuto.Services
                 AddTrimIgnoreCase(ref hc, n.GrpcMode);
                 AddTrimIgnoreCase(ref hc, n.KcpHeaderType);
                 AddExact(ref hc, n.KcpSeed);
-                AddTrimIgnoreCase(ref hc, n.StreamSecurity);
+                AddExact(ref hc, sec);
                 AddTrimIgnoreCase(ref hc, n.Flow);
                 AddExact(ref hc, n.SalamanderPass);
-                AddTrimIgnoreCase(ref hc, n.Hysteria2Ports);
+                AddExact(ref hc, CanonicalizeCsv(n.Hysteria2Ports));
                 AddTrimIgnoreCase(ref hc, n.Hysteria2HopInterval);
                 AddTrimIgnoreCase(ref hc, n.CongestionControl);
-                AddTrimIgnoreCase(ref hc, n.Sni);
-                AddTrimIgnoreCase(ref hc, n.Alpn);
-                AddTrimIgnoreCase(ref hc, n.Fingerprint);
-                AddExact(ref hc, n.PublicKey);
-                AddExact(ref hc, n.ShortId);
-                AddExact(ref hc, n.SpiderX);
-                AddExact(ref hc, n.CertificatePinSha256);
+                if (hasSec)
+                {
+                    AddTrimIgnoreCase(ref hc, n.Sni);
+                    AddExact(ref hc, CanonicalizeCsv(n.Alpn));
+                    AddTrimIgnoreCase(ref hc, n.Fingerprint);
+                    AddExact(ref hc, n.CertificatePinSha256);
+                }
+                if (isReality)
+                {
+                    AddExact(ref hc, n.PublicKey);
+                    AddExact(ref hc, n.ShortId);
+                    AddExact(ref hc, n.SpiderX);
+                }
                 AddExact(ref hc, n.WgLocalAddress);
                 AddExact(ref hc, n.WgReserved);
                 return hc.ToHashCode();

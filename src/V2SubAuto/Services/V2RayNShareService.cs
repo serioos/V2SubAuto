@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 
 namespace V2SubAuto.Services
@@ -15,6 +18,7 @@ namespace V2SubAuto.Services
         private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(10);
 
         private readonly object _syncLock = new();
+        private readonly object _lifecycleLock = new();
         private readonly object _reloadLock = new();
         private readonly LocalSubscriptionServer _server;
 
@@ -27,8 +31,9 @@ namespace V2SubAuto.Services
         private int _port = 18081;
         private bool _allowLan;
         private string _accessToken = string.Empty;
-        private string _lastRawContent = string.Empty;
-        private string _lastFileStamp = string.Empty;
+        // Store 32-byte SHA-256 hash instead of retaining the entire raw UTF-16 string in memory
+        private byte[] _lastRawHash = Array.Empty<byte>();
+        private (long DbTicks, long DbLen, long WalTicks, long WalLen, long CfgTicks, long CfgLen) _lastFileStamp;
         private int _sharedConfigCount;
         private string _resolvedGroupName = string.Empty;
         private string _lastError = string.Empty;
@@ -83,30 +88,45 @@ namespace V2SubAuto.Services
         public bool ApplyConfiguration(string? folderPath, string? groupName, int port, bool allowLan = false, string? accessToken = null, bool requireAuthToken = true)
         {
             bool serverOk;
-            lock (_syncLock)
+            lock (_lifecycleLock)
             {
-                if (_disposed) return false;
-
-                _folderPath = (folderPath ?? string.Empty).Trim();
-                _groupName = (groupName ?? string.Empty).Trim();
-                _port = port;
-                _allowLan = allowLan;
-                if (!string.IsNullOrWhiteSpace(accessToken))
+                bool configured;
+                string effectiveToken;
+                lock (_syncLock)
                 {
-                    _accessToken = accessToken.Trim();
-                }
-                else if (string.IsNullOrWhiteSpace(_accessToken))
-                {
-                    _accessToken = SettingsService.GenerateAccessToken();
+                    if (_disposed) return false;
+
+                    _folderPath = (folderPath ?? string.Empty).Trim();
+                    _groupName = (groupName ?? string.Empty).Trim();
+                    _port = port;
+                    _allowLan = allowLan;
+                    if (!string.IsNullOrWhiteSpace(accessToken))
+                    {
+                        _accessToken = accessToken.Trim();
+                    }
+                    else if (string.IsNullOrWhiteSpace(_accessToken))
+                    {
+                        _accessToken = SettingsService.GenerateAccessToken();
+                    }
+
+                    effectiveToken = _accessToken;
+                    _lastRawHash = Array.Empty<byte>();
+                    _lastFileStamp = default;
+
+                    configured = !string.IsNullOrWhiteSpace(_folderPath) && !string.IsNullOrWhiteSpace(_groupName);
+                    if (!configured)
+                    {
+                        DisposeWatchersLocked();
+                    }
+                    else
+                    {
+                        SetupWatcherLocked();
+                    }
                 }
 
-                _lastRawContent = string.Empty;
-                _lastFileStamp = string.Empty;
-
-                bool configured = !string.IsNullOrWhiteSpace(_folderPath) && !string.IsNullOrWhiteSpace(_groupName);
+                // Invoke _server.Stop() / _server.Start() outside _syncLock so OnLog subscribers cannot deadlock on property getters
                 if (!configured)
                 {
-                    DisposeWatchersLocked();
                     _server.Stop();
                     serverOk = true;
                 }
@@ -116,9 +136,8 @@ namespace V2SubAuto.Services
                         || _server.Port != port
                         || _server.AllowLanAccess != allowLan
                         || _server.RequireAuthToken != requireAuthToken
-                        || (requireAuthToken && !string.Equals(_server.AccessToken, _accessToken, StringComparison.Ordinal));
-                    serverOk = needRestart ? _server.Start(port, allowLan, _accessToken, requireAuthToken) : true;
-                    SetupWatcherLocked();
+                        || (requireAuthToken && !string.Equals(_server.AccessToken, effectiveToken, StringComparison.Ordinal));
+                    serverOk = needRestart ? _server.Start(port, allowLan, effectiveToken, requireAuthToken) : true;
                 }
             }
 
@@ -147,13 +166,15 @@ namespace V2SubAuto.Services
                         _resolvedGroupName = string.Empty;
                         _lastError = string.Empty;
                         _lastUpdatedUtc = null;
+                        _lastRawHash = Array.Empty<byte>();
                     }
                     _server.SetProfileTitle("V2RayN Share");
-                    _server.UpdatePayload(string.Empty, string.Empty, 0, DateTime.UtcNow);
+                    _server.UpdatePayload(string.Empty, 0, DateTime.UtcNow);
                     OnStatusChanged?.Invoke();
                     return;
                 }
 
+                var preLoadStamp = ComputeFileStamp(folder);
                 var result = V2RayNConfigReader.LoadGroupConfigs(folder, group);
                 if (!result.Success)
                 {
@@ -172,7 +193,7 @@ namespace V2SubAuto.Services
                     // Keep serving the last known-good payload on transient DB lock/read errors
                     if (!result.IsTransientError)
                     {
-                        _server.UpdatePayload(string.Empty, string.Empty, 0, DateTime.UtcNow);
+                        _server.UpdatePayload(string.Empty, 0, DateTime.UtcNow);
                     }
 
                     if (forceLog || errorChanged)
@@ -185,6 +206,7 @@ namespace V2SubAuto.Services
                 }
 
                 var nowUtc = DateTime.UtcNow;
+                var newHash = ComputeContentHash(result.RawContent);
                 bool contentChanged;
                 lock (_syncLock)
                 {
@@ -195,21 +217,21 @@ namespace V2SubAuto.Services
                         return;
                     }
 
-                    contentChanged = !string.Equals(_lastRawContent, result.RawContent, StringComparison.Ordinal)
+                    contentChanged = !_lastRawHash.AsSpan().SequenceEqual(newHash)
                                      || !string.IsNullOrEmpty(_lastError);
-                    _lastRawContent = result.RawContent;
-                    _lastFileStamp = ComputeFileStamp(folder);
+                    _lastRawHash = newHash;
+                    _lastFileStamp = preLoadStamp;
                     _lastError = string.Empty;
                     _resolvedGroupName = result.ResolvedGroupName;
                     _sharedConfigCount = result.ConfigCount;
                     _lastUpdatedUtc = nowUtc;
                 }
 
-                _server.SetProfileTitle(result.ResolvedGroupName);
-                _server.UpdatePayload(result.RawContent, result.Base64Content, result.ConfigCount, nowUtc);
-
-                if (forceLog || contentChanged)
+                if (contentChanged || forceLog)
                 {
+                    _server.SetProfileTitle(result.ResolvedGroupName);
+                    _server.UpdatePayload(result.RawContent, result.ConfigCount, nowUtc);
+
                     var skippedNote = result.SkippedCount > 0
                         ? $" ({result.SkippedCount} non-shareable/custom entry skipped)"
                         : string.Empty;
@@ -217,6 +239,34 @@ namespace V2SubAuto.Services
                 }
 
                 OnStatusChanged?.Invoke();
+                MemoryTrimmer.ScheduleTrim(1000);
+            }
+        }
+
+        private static byte[] ComputeContentHash(string content)
+        {
+            if (string.IsNullOrEmpty(content))
+                return Array.Empty<byte>();
+
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buf = ArrayPool<byte>.Shared.Rent(16384);
+            try
+            {
+                var encoder = Encoding.UTF8.GetEncoder();
+                var chars = content.AsSpan();
+                while (!chars.IsEmpty)
+                {
+                    encoder.Convert(chars, buf, flush: false, out int charsUsed, out int bytesUsed, out _);
+                    if (bytesUsed > 0) sha.AppendData(buf, 0, bytesUsed);
+                    chars = chars[charsUsed..];
+                }
+                encoder.Convert(ReadOnlySpan<char>.Empty, buf, flush: true, out _, out int finalBytes, out _);
+                if (finalBytes > 0) sha.AppendData(buf, 0, finalBytes);
+                return sha.GetHashAndReset();
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
             }
         }
 
@@ -290,9 +340,9 @@ namespace V2SubAuto.Services
             if (string.IsNullOrWhiteSpace(fileName))
                 return false;
 
+            // Omit guiNDB.db-shm because SQLite touches -shm on read/checkpoint operations even without data changes
             return fileName.Equals(V2RayNConfigReader.DbFileName, StringComparison.OrdinalIgnoreCase)
                 || fileName.Equals(V2RayNConfigReader.DbFileName + "-wal", StringComparison.OrdinalIgnoreCase)
-                || fileName.Equals(V2RayNConfigReader.DbFileName + "-shm", StringComparison.OrdinalIgnoreCase)
                 || fileName.Equals(V2RayNConfigReader.ConfigFileName, StringComparison.OrdinalIgnoreCase);
         }
 
@@ -312,7 +362,7 @@ namespace V2SubAuto.Services
         private void PollForChanges()
         {
             string folder;
-            string previousStamp;
+            (long DbTicks, long DbLen, long WalTicks, long WalLen, long CfgTicks, long CfgLen) previousStamp;
             bool needWatcherSetup = false;
 
             lock (_syncLock)
@@ -341,34 +391,34 @@ namespace V2SubAuto.Services
             }
 
             var currentStamp = ComputeFileStamp(folder);
-            if (!string.Equals(currentStamp, previousStamp, StringComparison.Ordinal))
+            if (currentStamp != previousStamp)
             {
                 ReloadNow(forceLog: false);
             }
         }
 
-        private static string ComputeFileStamp(string folder)
+        private static (long DbTicks, long DbLen, long WalTicks, long WalLen, long CfgTicks, long CfgLen) ComputeFileStamp(string folder)
         {
             if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
-                return string.Empty;
+                return default;
 
-            return string.Join("|",
-                GetFileStamp(Path.Combine(folder, V2RayNConfigReader.DbFileName)),
-                GetFileStamp(Path.Combine(folder, V2RayNConfigReader.DbFileName + "-wal")),
-                GetFileStamp(Path.Combine(folder, V2RayNConfigReader.ConfigFileName)));
+            var (dbT, dbL) = GetFileStamp(Path.Combine(folder, V2RayNConfigReader.DbFileName));
+            var (walT, walL) = GetFileStamp(Path.Combine(folder, V2RayNConfigReader.DbFileName + "-wal"));
+            var (cfgT, cfgL) = GetFileStamp(Path.Combine(folder, V2RayNConfigReader.ConfigFileName));
+            return (dbT, dbL, walT, walL, cfgT, cfgL);
         }
 
-        private static string GetFileStamp(string path)
+        private static (long Ticks, long Length) GetFileStamp(string path)
         {
             try
             {
                 var fi = new FileInfo(path);
-                if (!fi.Exists) return "0:0";
-                return $"{fi.LastWriteTimeUtc.Ticks}:{fi.Length}";
+                if (!fi.Exists) return (0, 0);
+                return (fi.LastWriteTimeUtc.Ticks, fi.Length);
             }
             catch
             {
-                return "err";
+                return (-1, -1);
             }
         }
 
@@ -401,6 +451,7 @@ namespace V2SubAuto.Services
                 if (_disposed) return;
                 _disposed = true;
                 DisposeWatchersLocked();
+                _lastRawHash = Array.Empty<byte>();
             }
 
             _server.Dispose();

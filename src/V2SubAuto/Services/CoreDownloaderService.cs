@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -20,6 +21,7 @@ namespace V2SubAuto.Services
     {
         private const long MaxArchiveDownloadBytes = 150L * 1024 * 1024; // 150 MB
         private const long MaxExtractedBinaryBytes = 200L * 1024 * 1024; // 200 MB
+        private const int MaxChecksumDownloadBytes = 1 * 1024 * 1024; // 1 MB
         private static readonly Regex Sha256HexRegex = new(@"^[0-9a-fA-F]{64}$", RegexOptions.Compiled);
         private static readonly Regex DgstSha256Regex = new(@"SHA2-256\s*=\s*([0-9a-fA-F]{64})", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
@@ -132,6 +134,12 @@ namespace V2SubAuto.Services
                     return false;
                 }
 
+                if (!IsAllowedHttpsUrl(downloadUrl))
+                {
+                    log($"Refusing to download {assetName}: non-HTTPS or invalid download URL.");
+                    return false;
+                }
+
                 if (string.IsNullOrWhiteSpace(expectedSha256))
                 {
                     log($"Refusing to install {exeFileName} ({releaseTag} / {assetName}): no upstream SHA-256 digest was published for verification.");
@@ -154,22 +162,29 @@ namespace V2SubAuto.Services
                     await using var fs = File.Create(tempZip);
                     using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
-                    var buffer = new byte[81920];
-                    long totalBytes = 0;
-                    while (true)
+                    var buffer = ArrayPool<byte>.Shared.Rent(81920);
+                    try
                     {
-                        int read = await netStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
-                        if (read <= 0) break;
-
-                        totalBytes += read;
-                        if (totalBytes > MaxArchiveDownloadBytes)
+                        long totalBytes = 0;
+                        while (true)
                         {
-                            log($"Aborted download of {assetName}: streamed size exceeded {MaxArchiveDownloadBytes / (1024 * 1024)} MB safety limit.");
-                            return false;
-                        }
+                            int read = await netStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+                            if (read <= 0) break;
 
-                        sha.AppendData(buffer, 0, read);
-                        await fs.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                            totalBytes += read;
+                            if (totalBytes > MaxArchiveDownloadBytes)
+                            {
+                                log($"Aborted download of {assetName}: streamed size exceeded {MaxArchiveDownloadBytes / (1024 * 1024)} MB safety limit.");
+                                return false;
+                            }
+
+                            sha.AppendData(buffer, 0, read);
+                            await fs.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(buffer);
                     }
 
                     actualSha256 = Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
@@ -210,21 +225,28 @@ namespace V2SubAuto.Services
                 await using (var entryStream = entry.Open())
                 await using (var outFs = File.Create(tempExe))
                 {
-                    var copyBuf = new byte[81920];
-                    long extracted = 0;
-                    while (true)
+                    var copyBuf = ArrayPool<byte>.Shared.Rent(81920);
+                    try
                     {
-                        int read = await entryStream.ReadAsync(copyBuf.AsMemory(0, copyBuf.Length), ct).ConfigureAwait(false);
-                        if (read <= 0) break;
-
-                        extracted += read;
-                        if (extracted > MaxExtractedBinaryBytes)
+                        long extracted = 0;
+                        while (true)
                         {
-                            log($"Aborted extraction of {exeFileName}: extracted size exceeded {MaxExtractedBinaryBytes / (1024 * 1024)} MB limit.");
-                            return false;
-                        }
+                            int read = await entryStream.ReadAsync(copyBuf.AsMemory(0, copyBuf.Length), ct).ConfigureAwait(false);
+                            if (read <= 0) break;
 
-                        await outFs.WriteAsync(copyBuf.AsMemory(0, read), ct).ConfigureAwait(false);
+                            extracted += read;
+                            if (extracted > MaxExtractedBinaryBytes)
+                            {
+                                log($"Aborted extraction of {exeFileName}: extracted size exceeded {MaxExtractedBinaryBytes / (1024 * 1024)} MB limit.");
+                                return false;
+                            }
+
+                            await outFs.WriteAsync(copyBuf.AsMemory(0, read), ct).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(copyBuf);
                     }
                 }
 
@@ -310,24 +332,65 @@ namespace V2SubAuto.Services
                 }
             }
 
-            if (dgstUrl != null)
+            if (dgstUrl != null && IsAllowedHttpsUrl(dgstUrl))
             {
-                var text = await http.GetStringAsync(dgstUrl, ct).ConfigureAwait(false);
-                var m = DgstSha256Regex.Match(text);
-                if (m.Success)
-                    return m.Groups[1].Value.ToLowerInvariant();
+                var text = await ReadBoundedTextAsync(http, dgstUrl, MaxChecksumDownloadBytes, ct).ConfigureAwait(false);
+                if (text != null)
+                {
+                    var m = DgstSha256Regex.Match(text);
+                    if (m.Success)
+                        return m.Groups[1].Value.ToLowerInvariant();
+                }
             }
 
-            if (sumUrl != null)
+            if (sumUrl != null && IsAllowedHttpsUrl(sumUrl))
             {
-                var text = await http.GetStringAsync(sumUrl, ct).ConfigureAwait(false);
-                var escaped = Regex.Escape(targetAssetName);
-                var m = Regex.Match(text, $@"(?m)^([0-9a-fA-F]{{64}})\s+\*?{escaped}\s*$");
-                if (m.Success)
-                    return m.Groups[1].Value.ToLowerInvariant();
+                var text = await ReadBoundedTextAsync(http, sumUrl, MaxChecksumDownloadBytes, ct).ConfigureAwait(false);
+                if (text != null)
+                {
+                    var escaped = Regex.Escape(targetAssetName);
+                    var m = Regex.Match(text, $@"(?m)^([0-9a-fA-F]{{64}})\s+\*?{escaped}\s*$");
+                    if (m.Success)
+                        return m.Groups[1].Value.ToLowerInvariant();
+                }
             }
 
             return null;
+        }
+
+        private static bool IsAllowedHttpsUrl(string? url)
+        {
+            return Uri.TryCreate(url, UriKind.Absolute, out var uri)
+                && uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static async Task<string?> ReadBoundedTextAsync(HttpClient http, string url, int maxBytes, CancellationToken ct)
+        {
+            using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            if (resp.Content.Headers.ContentLength > maxBytes)
+                return null;
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var ms = new MemoryStream();
+            var buf = ArrayPool<byte>.Shared.Rent(8192);
+            try
+            {
+                int total = 0;
+                while (true)
+                {
+                    int read = await stream.ReadAsync(buf.AsMemory(0, buf.Length), ct).ConfigureAwait(false);
+                    if (read <= 0) break;
+                    total += read;
+                    if (total > maxBytes) return null;
+                    ms.Write(buf, 0, read);
+                }
+                return System.Text.Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
         }
     }
 }

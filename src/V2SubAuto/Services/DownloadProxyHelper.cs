@@ -27,6 +27,7 @@ namespace V2SubAuto.Services
             {
                 handler.UseProxy = false;
                 handler.Proxy = null;
+                handler.DefaultProxyCredentials = null;
             }
         }
 

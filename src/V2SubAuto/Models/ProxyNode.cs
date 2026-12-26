@@ -23,6 +23,44 @@ namespace V2SubAuto.Models
         SingBox
     }
 
+    /// <summary>
+    /// Compact read-only projection of a surviving ProxyNode for the Dashboard DataGrid.
+    /// Drops ~35 protocol/transport/URI fields so idle memory stays minimal after a run completes.
+    /// </summary>
+    public sealed class SurvivingNodeSummary
+    {
+        public ProxyProtocol Protocol { get; init; }
+        public string Remarks { get; init; } = string.Empty;
+        public string Address { get; init; } = string.Empty;
+        public int Port { get; init; }
+        public int TcpingMs { get; init; } = -1;
+        public int RealDelayMs { get; init; } = -1;
+        public double DownloadSpeedMBps { get; init; }
+        public string SourceName { get; init; } = string.Empty;
+
+        public string ProtocolLabel => Protocol.ToString().ToUpperInvariant();
+        public string EndpointDisplay => Address.Contains(':') && !Address.StartsWith('[')
+            ? $"[{Address}]:{Port}"
+            : $"{Address}:{Port}";
+        public string TcpingDisplay => TcpingMs > 0 ? $"{TcpingMs} ms" : "-";
+        public string RealDelayDisplay => RealDelayMs > 0 ? $"{RealDelayMs} ms" : "-";
+        public string SpeedDisplay => DownloadSpeedMBps > 0
+            ? (DownloadSpeedMBps < 0.1 ? $"{DownloadSpeedMBps:0.00} MB/s" : $"{DownloadSpeedMBps:0.0} MB/s")
+            : "-";
+
+        public static SurvivingNodeSummary FromNode(ProxyNode node) => new()
+        {
+            Protocol = node.Protocol,
+            Remarks = node.Remarks,
+            Address = node.Address,
+            Port = node.Port,
+            TcpingMs = node.TcpingMs,
+            RealDelayMs = node.RealDelayMs,
+            DownloadSpeedMBps = node.DownloadSpeedMBps,
+            SourceName = node.SourceName
+        };
+    }
+
     public sealed class ProxyNode
     {
         public string Id { get; set; } = Guid.NewGuid().ToString("N");

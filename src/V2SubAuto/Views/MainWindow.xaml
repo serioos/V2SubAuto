@@ -8,7 +8,7 @@
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource BgMain}"
         Foreground="{StaticResource TextPrimary}"
-        FontFamily="Segoe UI Variable, Segoe UI, sans-serif"
+        FontFamily="Segoe UI Variable, Segoe UI"
         Closing="Window_Closing">
 
     <Grid Margin="16">
@@ -150,6 +150,10 @@
                                   AutoGenerateColumns="False"
                                   IsReadOnly="True"
                                   CanUserAddRows="False"
+                                  EnableRowVirtualization="True"
+                                  EnableColumnVirtualization="True"
+                                  VirtualizingPanel.IsVirtualizing="True"
+                                  VirtualizingPanel.VirtualizationMode="Recycling"
                                   HeadersVisibility="Column"
                                   GridLinesVisibility="Horizontal"
                                   Background="{StaticResource BgInput}"

@@ -233,9 +233,8 @@ namespace V2SubAuto.Services
                     }
 
                     var rawContent = string.Join("\n", uris);
-                    var base64Content = uris.Count > 0
-                        ? Convert.ToBase64String(Encoding.UTF8.GetBytes(rawContent))
-                        : string.Empty;
+                    // Base64 is streamed on demand by LocalSubscriptionServer to avoid duplicating large payloads in memory
+                    var base64Content = string.Empty;
 
                     result = new V2RayNGroupLoadResult
                     {
@@ -339,31 +338,89 @@ namespace V2SubAuto.Services
             {
                 DataSource = sourceDb,
                 Mode = SqliteOpenMode.ReadOnly,
+                Cache = SqliteCacheMode.Private,
                 Pooling = false,
                 DefaultTimeout = 5
             };
 
-            // Use SQLite's online backup API into an isolated in-memory database so the snapshot
-            // is transactionally consistent with live WAL writes and never tears main DB vs WAL.
-            using var memoryConn = new SqliteConnection("Data Source=:memory:;Pooling=False");
-            memoryConn.Open();
-
-            for (int attempt = 1; ; attempt++)
+            // Fast, low-memory path: query directly in read-only mode with a 512 KB page cache cap
+            // instead of copying the entire SQLite database into an unmanaged :memory: database.
+            try
             {
-                try
-                {
-                    using var sourceConn = new SqliteConnection(sourceCsb.ConnectionString);
-                    sourceConn.Open();
-                    sourceConn.BackupDatabase(memoryConn);
-                    break;
-                }
-                catch (SqliteException) when (attempt < 3)
-                {
-                    Thread.Sleep(150 * attempt);
-                }
+                using var directConn = new SqliteConnection(sourceCsb.ConnectionString);
+                directConn.Open();
+                ConfigureLowMemoryPragmas(directConn);
+                action(directConn);
+                return;
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6 or 14) // SQLITE_BUSY, SQLITE_LOCKED, SQLITE_CANTOPEN
+            {
+                // Fall back to a temporary on-disk snapshot if V2RayN holds a conflicting lock
             }
 
-            action(memoryConn);
+            var tempDbPath = Path.Combine(Path.GetTempPath(), $"v2subauto_snap_{Guid.NewGuid():N}.db");
+            try
+            {
+                var tempCsb = new SqliteConnectionStringBuilder
+                {
+                    DataSource = tempDbPath,
+                    Mode = SqliteOpenMode.ReadWriteCreate,
+                    Cache = SqliteCacheMode.Private,
+                    Pooling = false,
+                    DefaultTimeout = 5
+                };
+
+                using var snapConn = new SqliteConnection(tempCsb.ConnectionString);
+                snapConn.Open();
+                ConfigureLowMemoryPragmas(snapConn);
+
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        using var sourceConn = new SqliteConnection(sourceCsb.ConnectionString);
+                        sourceConn.Open();
+                        sourceConn.BackupDatabase(snapConn);
+                        break;
+                    }
+                    catch (SqliteException) when (attempt < 3)
+                    {
+                        Thread.Sleep(150 * attempt);
+                    }
+                }
+
+                action(snapConn);
+            }
+            finally
+            {
+                TryDeleteSnapshotFile(tempDbPath);
+                TryDeleteSnapshotFile(tempDbPath + "-wal");
+                TryDeleteSnapshotFile(tempDbPath + "-shm");
+            }
+        }
+
+        private static void ConfigureLowMemoryPragmas(SqliteConnection conn)
+        {
+            try
+            {
+                using var pragma = conn.CreateCommand();
+                pragma.CommandText = "PRAGMA cache_size = -512; PRAGMA temp_store = FILE;";
+                pragma.ExecuteNonQuery();
+            }
+            catch
+            {
+                // Non-fatal pragma hint
+            }
+        }
+
+        private static void TryDeleteSnapshotFile(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                    File.Delete(path);
+            }
+            catch { }
         }
 
         private static string? FindTableName(SqliteConnection conn, string expectedName)
@@ -406,14 +463,15 @@ namespace V2SubAuto.Services
             // V2RayN v7.19+/v8 uses Password + ProtoExtra/TransportExtra JSON; v6/v7 uses Id/Security/Flow/AlterId/Ports
             string rawPassword = row.GetString("Password");
             string rawId = row.GetString("Id");
-            string password = FirstNonEmpty(rawPassword, rawId);
+            string password = FirstNonEmptyRaw(rawPassword, rawId);
             string username = row.GetString("Username");
 
-            JsonElement? protoExtra = TryParseJsonObject(row.GetString("ProtoExtra"));
-            JsonElement? transportExtra = TryParseJsonObject(row.GetString("TransportExtra"));
+            var protoExtra = TryParseJsonMap(row.GetString("ProtoExtra"));
+            var transportExtra = TryParseJsonMap(row.GetString("TransportExtra"));
 
             string network = FirstNonEmpty(row.GetString("Network"), "tcp").Trim().ToLowerInvariant();
             if (network == "raw") network = "tcp";
+            else if (network == "http") network = "h2";
 
             string headerType = FirstNonEmpty(
                 row.GetString("HeaderType"),
@@ -490,6 +548,7 @@ namespace V2SubAuto.Services
                 7 => BuildHysteria2Uri(address, port, password, remarks,
                     FirstNonEmpty(GetJsonString(protoExtra, "salamanderPass"), path),
                     FirstNonEmpty(GetJsonString(protoExtra, "ports"), legacyPorts),
+                    FirstNonEmpty(GetJsonString(protoExtra, "hopInterval"), GetJsonString(protoExtra, "hop_interval")),
                     GetJsonString(protoExtra, "pinSHA256"),
                     sni, alpn, allowInsecure),
 
@@ -531,10 +590,10 @@ namespace V2SubAuto.Services
                 ["type"] = string.IsNullOrWhiteSpace(headerType) ? "none" : headerType,
                 ["host"] = host,
                 ["path"] = path,
-                ["tls"] = streamSecurity,
-                ["sni"] = sni,
-                ["alpn"] = alpn,
-                ["fp"] = fingerprint
+                ["tls"] = string.Equals(streamSecurity, "tls", StringComparison.OrdinalIgnoreCase) ? "tls" : string.Empty,
+                ["sni"] = string.Equals(streamSecurity, "tls", StringComparison.OrdinalIgnoreCase) ? sni : string.Empty,
+                ["alpn"] = string.Equals(streamSecurity, "tls", StringComparison.OrdinalIgnoreCase) ? alpn : string.Empty,
+                ["fp"] = string.Equals(streamSecurity, "tls", StringComparison.OrdinalIgnoreCase) ? fingerprint : string.Empty
             };
             if (allowInsecure)
             {
@@ -589,7 +648,7 @@ namespace V2SubAuto.Services
             if (string.IsNullOrWhiteSpace(method))
                 return string.Empty;
 
-            var userInfo = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{method}:{password}"));
+            var userInfo = ToBase64Url($"{method}:{password}");
             var query = new List<(string Key, string Value)>();
             if (!string.IsNullOrWhiteSpace(plugin))
                 query.Add(("plugin", plugin));
@@ -603,7 +662,7 @@ namespace V2SubAuto.Services
             string? userInfo = null;
             if (!string.IsNullOrWhiteSpace(username) || !string.IsNullOrWhiteSpace(password))
             {
-                userInfo = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{username}:{password}"));
+                userInfo = ToBase64Url($"{username}:{password}");
             }
 
             return BuildStandardUri("socks", userInfo, address, port, null, remarks);
@@ -623,7 +682,7 @@ namespace V2SubAuto.Services
 
         private static string BuildHysteria2Uri(
             string address, int port, string password, string remarks,
-            string salamanderPass, string ports, string pinSha256,
+            string salamanderPass, string ports, string hopInterval, string pinSha256,
             string sni, string alpn, bool allowInsecure)
         {
             var query = new List<(string Key, string Value)>();
@@ -636,6 +695,7 @@ namespace V2SubAuto.Services
                 query.Add(("obfs-password", salamanderPass));
             }
             if (!string.IsNullOrWhiteSpace(ports)) query.Add(("mport", ports));
+            if (!string.IsNullOrWhiteSpace(hopInterval)) query.Add(("hop_interval", hopInterval));
             if (!string.IsNullOrWhiteSpace(pinSha256)) query.Add(("pinSHA256", pinSha256));
 
             return BuildStandardUri("hysteria2", Uri.EscapeDataString(password), address, port, query, remarks);
@@ -827,66 +887,57 @@ namespace V2SubAuto.Services
             }
         }
 
-        private static JsonElement? TryParseJsonObject(string json)
+        private static string ToBase64Url(string text)
+        {
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(text))
+                .Replace('+', '-')
+                .Replace('/', '_')
+                .TrimEnd('=');
+        }
+
+        private static Dictionary<string, string>? TryParseJsonMap(string json)
         {
             if (string.IsNullOrWhiteSpace(json))
                 return null;
-
             try
             {
                 using var doc = JsonDocument.Parse(json);
-                if (doc.RootElement.ValueKind == JsonValueKind.Object)
-                    return doc.RootElement.Clone();
-            }
-            catch { }
-            return null;
-        }
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                    return null;
 
-        private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
-        {
-            if (obj.ValueKind == JsonValueKind.Object)
-            {
-                foreach (var prop in obj.EnumerateObject())
+                var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var prop in doc.RootElement.EnumerateObject())
                 {
-                    if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+                    map[prop.Name] = prop.Value.ValueKind switch
                     {
-                        value = prop.Value;
-                        return true;
-                    }
+                        JsonValueKind.String => prop.Value.GetString() ?? string.Empty,
+                        JsonValueKind.Number => prop.Value.GetRawText(),
+                        JsonValueKind.True => "true",
+                        JsonValueKind.False => "false",
+                        JsonValueKind.Object or JsonValueKind.Array => prop.Value.GetRawText(),
+                        _ => string.Empty
+                    };
                 }
+                return map;
             }
-            value = default;
-            return false;
-        }
-
-        private static string GetJsonString(JsonElement? obj, string name)
-        {
-            if (obj == null || !TryGetPropertyIgnoreCase(obj.Value, name, out var val))
-                return string.Empty;
-
-            return val.ValueKind switch
+            catch
             {
-                JsonValueKind.String => val.GetString() ?? string.Empty,
-                JsonValueKind.Number => val.GetRawText(),
-                JsonValueKind.True => "true",
-                JsonValueKind.False => "false",
-                JsonValueKind.Object or JsonValueKind.Array => val.GetRawText(),
-                _ => string.Empty
-            };
+                return null;
+            }
         }
 
-        private static int GetJsonInt(JsonElement? obj, string name, int fallback)
+        private static string GetJsonString(Dictionary<string, string>? map, string name)
         {
-            if (obj == null || !TryGetPropertyIgnoreCase(obj.Value, name, out var val))
-                return fallback;
+            return map != null && map.TryGetValue(name, out var val) ? val : string.Empty;
+        }
 
-            if (val.ValueKind == JsonValueKind.Number && val.TryGetInt32(out var n))
-                return n;
-
-            if (val.ValueKind == JsonValueKind.String &&
-                int.TryParse(val.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var s))
-                return s;
-
+        private static int GetJsonInt(Dictionary<string, string>? map, string name, int fallback)
+        {
+            if (map != null && map.TryGetValue(name, out var val) &&
+                int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+            {
+                return parsed;
+            }
             return fallback;
         }
 
@@ -896,6 +947,16 @@ namespace V2SubAuto.Services
             {
                 if (!string.IsNullOrWhiteSpace(v))
                     return v.Trim();
+            }
+            return string.Empty;
+        }
+
+        private static string FirstNonEmptyRaw(params string[] values)
+        {
+            foreach (var v in values)
+            {
+                if (!string.IsNullOrEmpty(v))
+                    return v;
             }
             return string.Empty;
         }

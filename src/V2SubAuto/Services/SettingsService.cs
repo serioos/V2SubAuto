@@ -124,55 +124,55 @@ namespace V2SubAuto.Services
                             .ToList();
 
                         if (loaded.RefreshIntervalMinutes < 1)
-                            loaded.RefreshIntervalMinutes = defaultsRef.RefreshIntervalMinutes;
+                        { loaded.RefreshIntervalMinutes = defaultsRef.RefreshIntervalMinutes; needsResave = true; }
                         else if (loaded.RefreshIntervalMinutes > MaxRefreshIntervalMinutes)
-                            loaded.RefreshIntervalMinutes = MaxRefreshIntervalMinutes;
+                        { loaded.RefreshIntervalMinutes = MaxRefreshIntervalMinutes; needsResave = true; }
 
                         if (loaded.TcpingBatchSize < 1)
-                            loaded.TcpingBatchSize = defaultsRef.TcpingBatchSize;
+                        { loaded.TcpingBatchSize = defaultsRef.TcpingBatchSize; needsResave = true; }
                         else if (loaded.TcpingBatchSize > MaxTcpingBatchSize)
-                            loaded.TcpingBatchSize = MaxTcpingBatchSize;
+                        { loaded.TcpingBatchSize = MaxTcpingBatchSize; needsResave = true; }
 
                         if (loaded.TcpingTimeoutSeconds < 1)
-                            loaded.TcpingTimeoutSeconds = defaultsRef.TcpingTimeoutSeconds;
+                        { loaded.TcpingTimeoutSeconds = defaultsRef.TcpingTimeoutSeconds; needsResave = true; }
                         else if (loaded.TcpingTimeoutSeconds > MaxTcpingTimeoutSeconds)
-                            loaded.TcpingTimeoutSeconds = MaxTcpingTimeoutSeconds;
+                        { loaded.TcpingTimeoutSeconds = MaxTcpingTimeoutSeconds; needsResave = true; }
 
                         if (loaded.RealPingBatchSize < 1)
-                            loaded.RealPingBatchSize = defaultsRef.RealPingBatchSize;
+                        { loaded.RealPingBatchSize = defaultsRef.RealPingBatchSize; needsResave = true; }
                         else if (loaded.RealPingBatchSize > AppSettings.MaxRealPingBatchSize)
-                            loaded.RealPingBatchSize = AppSettings.MaxRealPingBatchSize;
+                        { loaded.RealPingBatchSize = AppSettings.MaxRealPingBatchSize; needsResave = true; }
 
                         if (loaded.RealPingTimeoutSeconds < 2)
-                            loaded.RealPingTimeoutSeconds = defaultsRef.RealPingTimeoutSeconds;
+                        { loaded.RealPingTimeoutSeconds = defaultsRef.RealPingTimeoutSeconds; needsResave = true; }
                         else if (loaded.RealPingTimeoutSeconds > MaxRealPingTimeoutSeconds)
-                            loaded.RealPingTimeoutSeconds = MaxRealPingTimeoutSeconds;
+                        { loaded.RealPingTimeoutSeconds = MaxRealPingTimeoutSeconds; needsResave = true; }
 
                         if (loaded.BatchDelayIntervalSeconds < 0)
-                            loaded.BatchDelayIntervalSeconds = 0;
+                        { loaded.BatchDelayIntervalSeconds = 0; needsResave = true; }
                         else if (loaded.BatchDelayIntervalSeconds > MaxBatchDelayIntervalSeconds)
-                            loaded.BatchDelayIntervalSeconds = MaxBatchDelayIntervalSeconds;
+                        { loaded.BatchDelayIntervalSeconds = MaxBatchDelayIntervalSeconds; needsResave = true; }
 
                         if (loaded.MixedConcurrencyCount < 1)
-                            loaded.MixedConcurrencyCount = defaultsRef.MixedConcurrencyCount;
+                        { loaded.MixedConcurrencyCount = defaultsRef.MixedConcurrencyCount; needsResave = true; }
                         else if (loaded.MixedConcurrencyCount > MaxMixedConcurrencyCount)
-                            loaded.MixedConcurrencyCount = MaxMixedConcurrencyCount;
+                        { loaded.MixedConcurrencyCount = MaxMixedConcurrencyCount; needsResave = true; }
 
                         if (loaded.SpeedTestTimeoutSeconds < 2)
-                            loaded.SpeedTestTimeoutSeconds = defaultsRef.SpeedTestTimeoutSeconds;
+                        { loaded.SpeedTestTimeoutSeconds = defaultsRef.SpeedTestTimeoutSeconds; needsResave = true; }
                         else if (loaded.SpeedTestTimeoutSeconds > MaxSpeedTestTimeoutSeconds)
-                            loaded.SpeedTestTimeoutSeconds = MaxSpeedTestTimeoutSeconds;
+                        { loaded.SpeedTestTimeoutSeconds = MaxSpeedTestTimeoutSeconds; needsResave = true; }
 
                         if (double.IsNaN(loaded.MinDownloadSpeedMBps) || double.IsInfinity(loaded.MinDownloadSpeedMBps) || loaded.MinDownloadSpeedMBps < 0)
-                            loaded.MinDownloadSpeedMBps = defaultsRef.MinDownloadSpeedMBps;
+                        { loaded.MinDownloadSpeedMBps = defaultsRef.MinDownloadSpeedMBps; needsResave = true; }
                         if (loaded.MaxOutputConfigs < 0)
-                            loaded.MaxOutputConfigs = 0;
+                        { loaded.MaxOutputConfigs = 0; needsResave = true; }
                         if (loaded.LocalServerPort < 1024 || loaded.LocalServerPort > 65535)
-                            loaded.LocalServerPort = defaultsRef.LocalServerPort;
+                        { loaded.LocalServerPort = defaultsRef.LocalServerPort; needsResave = true; }
                         if (loaded.ShareServerPort < 1024 || loaded.ShareServerPort > 65535)
-                            loaded.ShareServerPort = defaultsRef.ShareServerPort;
+                        { loaded.ShareServerPort = defaultsRef.ShareServerPort; needsResave = true; }
                         if (loaded.ShareServerPort == loaded.LocalServerPort)
-                            loaded.ShareServerPort = loaded.LocalServerPort < 65535 ? loaded.LocalServerPort + 1 : loaded.LocalServerPort - 1;
+                        { loaded.ShareServerPort = loaded.LocalServerPort < 65535 ? loaded.LocalServerPort + 1 : loaded.LocalServerPort - 1; needsResave = true; }
 
                         if (string.IsNullOrWhiteSpace(loaded.LocalServerAccessToken) || loaded.LocalServerAccessToken.Trim().Length < 16)
                         {
@@ -197,15 +197,15 @@ namespace V2SubAuto.Services
                         loaded.V2RayNConfigFolder = (loaded.V2RayNConfigFolder ?? string.Empty).Trim();
                         loaded.V2RayNSubscriptionGroup = (loaded.V2RayNSubscriptionGroup ?? string.Empty).Trim();
                         if (!Enum.IsDefined(typeof(SortOrderMode), loaded.OutputSortMode))
-                            loaded.OutputSortMode = defaultsRef.OutputSortMode;
+                        { loaded.OutputSortMode = defaultsRef.OutputSortMode; needsResave = true; }
                         if (!SubscriptionImportParser.TryParseHttpUrl(loaded.RealPingTestUrl, out _))
-                            loaded.RealPingTestUrl = defaultsRef.RealPingTestUrl;
+                        { loaded.RealPingTestUrl = defaultsRef.RealPingTestUrl; needsResave = true; }
                         if (!SubscriptionImportParser.TryParseHttpUrl(loaded.SpeedTestUrl, out _))
-                            loaded.SpeedTestUrl = defaultsRef.SpeedTestUrl;
+                        { loaded.SpeedTestUrl = defaultsRef.SpeedTestUrl; needsResave = true; }
                         if (string.IsNullOrWhiteSpace(loaded.XrayExecutablePath))
-                            loaded.XrayExecutablePath = defaultsRef.XrayExecutablePath;
+                        { loaded.XrayExecutablePath = defaultsRef.XrayExecutablePath; needsResave = true; }
                         if (string.IsNullOrWhiteSpace(loaded.SingboxExecutablePath))
-                            loaded.SingboxExecutablePath = defaultsRef.SingboxExecutablePath;
+                        { loaded.SingboxExecutablePath = defaultsRef.SingboxExecutablePath; needsResave = true; }
 
                         if (needsResave)
                         {
@@ -318,7 +318,7 @@ namespace V2SubAuto.Services
             return Path.GetFullPath(Path.Combine(DataDirectory, configuredPath));
         }
 
-        public void SaveLastSubscription(string rawContent, string base64Content)
+        public void SaveLastSubscription(string rawContent, string? base64Content = null)
         {
             try
             {
@@ -326,7 +326,13 @@ namespace V2SubAuto.Services
                 {
                     Directory.CreateDirectory(DataDirectory);
                     WriteTextAtomic(LastSubRawPath, ProtectCacheText(rawContent ?? string.Empty));
-                    WriteTextAtomic(LastSubBase64Path, ProtectCacheText(base64Content ?? string.Empty));
+                    // Remove redundant base64 cache file if present (LocalSubscriptionServer encodes base64 on the fly)
+                    try
+                    {
+                        if (File.Exists(LastSubBase64Path))
+                            File.Delete(LastSubBase64Path);
+                    }
+                    catch { }
                 }
             }
             catch
@@ -337,24 +343,36 @@ namespace V2SubAuto.Services
 
         public (string Raw, string Base64) LoadLastSubscription()
         {
-            try
+            lock (_saveLock)
             {
-                bool legacyPlaintextDetected = false;
-                var raw = ReadCacheFile(LastSubRawPath, ref legacyPlaintextDetected);
-                var b64 = ReadCacheFile(LastSubBase64Path, ref legacyPlaintextDetected);
-
-                // Transparently upgrade any legacy plaintext cache files to DPAPI-protected storage
-                if (legacyPlaintextDetected && OperatingSystem.IsWindows() &&
-                    (!string.IsNullOrWhiteSpace(raw) || !string.IsNullOrWhiteSpace(b64)))
+                try
                 {
-                    SaveLastSubscription(raw, b64);
-                }
+                    bool legacyPlaintextDetected = false;
+                    var raw = ReadCacheFile(LastSubRawPath, ref legacyPlaintextDetected);
+                    var b64 = string.IsNullOrWhiteSpace(raw)
+                        ? ReadCacheFile(LastSubBase64Path, ref legacyPlaintextDetected)
+                        : string.Empty;
 
-                return (raw, b64);
-            }
-            catch
-            {
-                return (string.Empty, string.Empty);
+                    // Transparently upgrade any legacy plaintext cache files to DPAPI-protected storage
+                    if (legacyPlaintextDetected && OperatingSystem.IsWindows() &&
+                        (!string.IsNullOrWhiteSpace(raw) || !string.IsNullOrWhiteSpace(b64)))
+                    {
+                        var effectiveRaw = !string.IsNullOrWhiteSpace(raw)
+                            ? raw
+                            : (NodeParser.TryDecodeBase64(b64) ?? string.Empty);
+                        if (!string.IsNullOrWhiteSpace(effectiveRaw))
+                        {
+                            SaveLastSubscription(effectiveRaw);
+                            return (effectiveRaw, string.Empty);
+                        }
+                    }
+
+                    return (raw, b64);
+                }
+                catch
+                {
+                    return (string.Empty, string.Empty);
+                }
             }
         }
 
@@ -387,7 +405,8 @@ namespace V2SubAuto.Services
                 return DpapiMagicPrefix + Convert.ToBase64String(protectedBytes);
             }
 
-            return plaintext;
+            // Fail closed on Windows: never silently downgrade credential-bearing cache to plaintext
+            throw new CryptographicException("Windows DPAPI protection failed for subscription cache.");
         }
 
         private static string UnprotectCacheText(string stored)
@@ -485,6 +504,8 @@ namespace V2SubAuto.Services
         private static bool TryDpapiProtect(byte[] data, byte[] entropy, out byte[] protectedBytes)
         {
             protectedBytes = Array.Empty<byte>();
+            if (data == null || data.Length == 0)
+                return false;
             var inBlob = default(DATA_BLOB);
             var entBlob = default(DATA_BLOB);
             var outBlob = default(DATA_BLOB);
@@ -516,6 +537,8 @@ namespace V2SubAuto.Services
         private static bool TryDpapiUnprotect(byte[] protectedBytes, byte[] entropy, out byte[] plainBytes)
         {
             plainBytes = Array.Empty<byte>();
+            if (protectedBytes == null || protectedBytes.Length == 0)
+                return false;
             var inBlob = default(DATA_BLOB);
             var entBlob = default(DATA_BLOB);
             var outBlob = default(DATA_BLOB);

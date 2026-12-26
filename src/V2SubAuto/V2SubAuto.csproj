@@ -14,12 +14,20 @@
     <Description>Lightweight Windows 11 tray automation app replicating V2RayN's subscription, deduplication, Tcping, Real Delay, and Speedtest pipeline.</Description>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <PublishSingleFile>false</PublishSingleFile>
+    <!-- Favor low idle memory footprint and prompt VM decommit back to Windows -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   </PropertyGroup>
+
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="9" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
